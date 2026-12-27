@@ -13,6 +13,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(ARC_BUILD_ARCHIVE OFF CACHE BOOL "" FORCE)
 set(ARC_BUILD_NET ON CACHE BOOL "" FORCE)
 set(ARC_BUILD_TAG ON CACHE BOOL "" FORCE)
+set(ARC_BUILD_JSON ON CACHE BOOL "" FORCE)
 add_subdirectory(
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/src_ArchiveEngine
     ${CMAKE_CURRENT_BINARY_DIR}/archive_engine
@@ -37,4 +38,4 @@ target_include_directories(kobuzapi_core PUBLIC
 )
 target_compile_features(kobuzapi_core PUBLIC cxx_std_17)
 
-target_link_libraries(kobuzapi_core PUBLIC arc_util arc_net arc_tag)
+target_link_libraries(kobuzapi_core PUBLIC arc_util arc_net arc_tag arc_json)

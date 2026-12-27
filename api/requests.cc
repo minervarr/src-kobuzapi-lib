@@ -146,7 +146,7 @@ Result<std::string> handle_response(const arc::HttpResponse &response,
 
     if (status >= 200 && status < 300) return body;
 
-    nlohmann::json err = nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false);
+    arc::json::Value err = arc::json::Value::parse(body, /*allow_exceptions=*/false);
     if (!err.is_discarded() && err.is_object()) {
         int code = err.value("code", 0);
         std::string message = err.value("message", "Unknown error");

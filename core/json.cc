@@ -4,7 +4,7 @@
 
 namespace kb {
 
-using nlohmann::json;
+using json = arc::json::Value;
 using jsonu::get_opt;
 using jsonu::present;
 
@@ -15,8 +15,8 @@ std::optional<std::string> flexible_name(const json &j, const char *key) {
     const json &v = j.at(key);
     if (v.is_string()) return v.get<std::string>();
     if (v.is_object()) {
-        auto it = v.find("display");
-        if (it != v.end() && it->is_string()) return it->get<std::string>();
+        const json *disp = v.find("display");
+        if (disp && disp->is_string()) return disp->get<std::string>();
         throw std::runtime_error("object missing 'display' field");
     }
     return v.dump();

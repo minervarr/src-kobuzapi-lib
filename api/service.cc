@@ -52,7 +52,7 @@ struct LoginResponse {
     std::optional<std::string> country_code;
 };
 
-void from_json(const nlohmann::json &j, LoginResponse &v) {
+void from_json(const arc::json::Value &j, LoginResponse &v) {
     jsonu::get_opt(j, "user_auth_token", v.user_auth_token);
     if (jsonu::present(j, "user")) {
         const auto &user = j.at("user");

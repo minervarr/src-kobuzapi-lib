@@ -27,7 +27,7 @@ A portable C++17 Qobuz API client (port of the Rust library \code{kobuzapi}), id
 \end{itemize}
 
 \section*{Libraries}
-Bundled: \code{third\_party/src\_ArchiveEngine} (submodule of \code{src\_ArchiveEngine}, folder named exactly like its repository; only \code{util}, \code{net} and \code{tag} are built, \code{ARC\_BUILD\_ARCHIVE} is forced OFF; \code{fs} is built too because it is ON by default and costs nothing). Vendored: \code{third\_party/nlohmann/json.hpp} (nlohmann/json 3.11.3, single header, MIT). Downloaded at build time on Android only: mbedTLS 3.6.2, curl 8.11.1.
+Bundled: \code{third\_party/src\_ArchiveEngine} (submodule of \code{src\_ArchiveEngine}, folder named exactly like its repository; only \code{util}, \code{net}, \code{tag} and \code{json} are built, \code{ARC\_BUILD\_ARCHIVE} is forced OFF; \code{fs} is built too because it is ON by default and costs nothing).  JSON is \code{arc\_json} from that submodule; nlohmann/json is no longer vendored. Downloaded at build time on Android only: mbedTLS 3.6.2, curl 8.11.1.
 
 \section*{How another application embeds it}
 Add this repository as a submodule named \code{src\_KobuzapiLib}, run \code{git submodule update --init} inside it, and write \code{add\_subdirectory(<path>/src\_KobuzapiLib)}; link \code{kobuzapi\_core}. If you already built curl in your project, define \code{CURL::libcurl} before that line. Include \code{<api/service.hh>}, \code{<download/download.hh>}, etc. The old path \code{<submodule>/core} no longer exists.
@@ -40,5 +40,6 @@ Add this repository as a submodule named \code{src\_KobuzapiLib}, run \code{git 
 \item 2026-12-26: \code{scripts/} moved to \code{test\_}: build scripts are per platform.
 \item 2026-12-26: root \code{CMakeLists.txt} gained a system-TagLib fallback so the repository configures standalone; it is skipped on Android and whenever the consumer already defines \code{tag}.
 \item 2026-12-27: TagLib dropped. \code{arc\_tag} (in \code{src\_ArchiveEngine}) writes FLAC and MP3 tags itself; the system-TagLib fallback in the root \code{CMakeLists.txt} was removed.
+\item 2026-12-27: nlohmann/json dropped; JSON is \code{arc\_json} (\code{src\_ArchiveEngine/json}).
 \end{itemize}
 \end{document}

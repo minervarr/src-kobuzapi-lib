@@ -3,7 +3,7 @@
 // Port of src/models/* — every field optional, mirroring the Rust models.
 // Box<T> fields become std::shared_ptr<T> (null = absent); Option<T> fields
 // become std::optional<T>. Raw serde_json::Value passthroughs are stored as
-// nlohmann::json (null = absent).
+// arc::json::Value (null = absent).
 
 #include <cstdint>
 #include <memory>
@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include <arc/json.hh>
 
 namespace kb {
 
@@ -118,7 +118,7 @@ struct Album {
     std::optional<std::string> product_url;
     std::optional<int64_t> released_at;
     std::optional<std::string> copyright;
-    nlohmann::json product_sales_factors; // raw passthrough, null = absent
+    arc::json::Value product_sales_factors; // raw passthrough, null = absent
     std::optional<int> maximum_bit_depth;
     std::optional<double> maximum_sampling_rate;
     std::optional<int> maximum_channel_count;
@@ -153,7 +153,7 @@ struct Track {
     std::optional<std::string> release_date_original;
     std::optional<std::string> release_date_stream;
     std::optional<bool> parental_warning;
-    nlohmann::json product_sales_factors;
+    arc::json::Value product_sales_factors;
 };
 
 struct Credential {
