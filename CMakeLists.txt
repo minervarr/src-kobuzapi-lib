@@ -6,17 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Reusable native engine (HTTP, tagging, utils) from the src_ArchiveEngine
-# submodule (folder named like its repository). On desktop the consumer may
-# already have CURL::libcurl and a `tag` (TagLib) target in scope (see
-# third_party/src_ArchiveEngine/net and tag CMakeLists.txt); when it does not,
-# this file falls back to the system TagLib (libcurl is found by the engine
-# itself) so the repository configures standalone. On Android both are
-# cross-compiled automatically.
-if(NOT ANDROID AND NOT TARGET tag)
-    find_package(taglib CONFIG REQUIRED)
-    add_library(tag INTERFACE)
-    target_link_libraries(tag INTERFACE TagLib::tag)
-endif()
+# submodule (folder named like its repository). The tag writer (arc_tag) has no
+# third-party dependency. On desktop the consumer may already have CURL::libcurl
+# in scope (see third_party/src_ArchiveEngine/net/CMakeLists.txt); on Android
+# curl is cross-compiled automatically.
 set(ARC_BUILD_ARCHIVE OFF CACHE BOOL "" FORCE)
 set(ARC_BUILD_NET ON CACHE BOOL "" FORCE)
 set(ARC_BUILD_TAG ON CACHE BOOL "" FORCE)
