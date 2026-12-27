@@ -35,7 +35,7 @@ Add this repository as a submodule named \code{src\_QobuzApi}, run \code{git sub
 \section*{Decisions}
 \begin{itemize}[nosep]
 \item 2026-12-26: \code{core/} flattened to the root; the inner folder \code{core/core} became \code{core/} (so includes such as \code{"core/errors.hh"} are unchanged). Undo: move the folders back into \code{core/}.
-\item 2026-12-26: \code{platform/android} submodule removed (dependency goes upward only; glue is documentation). The GitHub repo \code{src\_android\_KobuzapiLib} is untouched.
+\item 2026-12-26: \code{platform/android} submodule removed (dependency goes upward only; glue is documentation). The GitHub repo \code{src\_android\_KobuzapiLib} was archived on 2026-12-27.
 \item 2026-12-26: submodule \code{engine/archive\_engine} renamed to \code{third\_party/src\_ArchiveEngine} (folder named like its repo; \code{third\_party/} already holds the vendored json, and the one-folder \code{engine/} wrapper disappears). Pointer bumped to the flattened \code{src\_ArchiveEngine} (85bddc1). The \code{.gitmodules} section name was changed to match the path.
 \item 2026-12-26: \code{scripts/} moved to \code{test\_}: build scripts are per platform.
 \item 2026-12-26: root \code{CMakeLists.txt} gained a system-TagLib fallback so the repository configures standalone; it is skipped on Android and whenever the consumer already defines \code{tag}.
