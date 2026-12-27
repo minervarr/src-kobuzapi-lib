@@ -19,7 +19,7 @@ add_subdirectory(
     ${CMAKE_CURRENT_BINARY_DIR}/archive_engine
 )
 
-# Platform-agnostic API library — no JNI here (the Android glue is a recipe in doc_KobuzapiLib).
+# Platform-agnostic API library — no JNI here (the Android glue is a recipe in doc_QobuzApi).
 add_library(kobuzapi_core STATIC
     core/errors.cc
     core/json.cc

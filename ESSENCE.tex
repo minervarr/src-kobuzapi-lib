@@ -1,7 +1,7 @@
 \documentclass[11pt,a4paper]{article}
 \usepackage[T1]{fontenc}\usepackage{lmodern}\usepackage[margin=2.2cm]{geometry}\usepackage{enumitem}
 \newcommand{\code}[1]{\texttt{#1}}
-\title{src\_KobuzapiLib --- ESSENCE}\author{KobuzapiLib}\date{2026-12-26}
+\title{src\_QobuzApi --- ESSENCE}\author{QobuzApi}\date{2026-12-26}
 \begin{document}\maketitle
 \section*{What the essential code is}
 A portable C++17 Qobuz API client (port of the Rust library \code{kobuzapi}), identical on Linux, Windows and Android: one static library target \code{kobuzapi\_core} (namespace \code{kb}). The repository root \emph{is} the library (no \code{core/} wrapper): \code{CMakeLists.txt} plus
@@ -14,9 +14,9 @@ A portable C++17 Qobuz API client (port of the Rust library \code{kobuzapi}), id
 
 \section*{What is deliberately NOT inside, and why}
 \begin{itemize}[nosep]
-\item JNI, Java, Gradle, manifest, CA bundle asset: platform glue of a library is documentation. Recipe in \code{doc\_KobuzapiLib/ANDROID\_JNI\_RECIPE.tex}, runnable project in \code{test\_KobuzapiLib/android\_example/}. The library has no JNI so it compiles without a platform SDK.
-\item Build scripts (\code{build.sh}, \code{build.bat}): per platform, now in \code{test\_KobuzapiLib/scripts/}.
-\item Tests: \code{test\_KobuzapiLib} (7 ctest tests). Manual, structure and usage: \code{doc\_KobuzapiLib}.
+\item JNI, Java, Gradle, manifest, CA bundle asset: platform glue of a library is documentation. Recipe in \code{doc\_QobuzApi/ANDROID\_JNI\_RECIPE.tex}, runnable project in \code{test\_QobuzApi/android\_example/}. The library has no JNI so it compiles without a platform SDK.
+\item Build scripts (\code{build.sh}, \code{build.bat}): per platform, now in \code{test\_QobuzApi/scripts/}.
+\item Tests: \code{test\_QobuzApi} (7 ctest tests). Manual, structure and usage: \code{doc\_QobuzApi}.
 \item No platform repository exists or is planned: the library has no interface of its own.
 \end{itemize}
 
@@ -30,7 +30,7 @@ A portable C++17 Qobuz API client (port of the Rust library \code{kobuzapi}), id
 Bundled: \code{third\_party/src\_ArchiveEngine} (submodule of \code{src\_ArchiveEngine}, folder named exactly like its repository; only \code{util}, \code{net}, \code{tag} and \code{json} are built, \code{ARC\_BUILD\_ARCHIVE} is forced OFF; \code{fs} is built too because it is ON by default and costs nothing).  JSON is \code{arc\_json} from that submodule; nlohmann/json is no longer vendored. Downloaded at build time on Android only: mbedTLS 3.6.2, curl 8.11.1.
 
 \section*{How another application embeds it}
-Add this repository as a submodule named \code{src\_KobuzapiLib}, run \code{git submodule update --init} inside it, and write \code{add\_subdirectory(<path>/src\_KobuzapiLib)}; link \code{kobuzapi\_core}. If you already built curl in your project, define \code{CURL::libcurl} before that line. Include \code{<api/service.hh>}, \code{<download/download.hh>}, etc. The old path \code{<submodule>/core} no longer exists.
+Add this repository as a submodule named \code{src\_QobuzApi}, run \code{git submodule update --init} inside it, and write \code{add\_subdirectory(<path>/src\_QobuzApi)}; link \code{kobuzapi\_core}. If you already built curl in your project, define \code{CURL::libcurl} before that line. Include \code{<api/service.hh>}, \code{<download/download.hh>}, etc. The old path \code{<submodule>/core} no longer exists.
 
 \section*{Decisions}
 \begin{itemize}[nosep]
