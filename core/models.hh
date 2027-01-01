@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include <arc/json.hh>
@@ -87,6 +88,15 @@ struct AudioInfo {
     std::optional<std::string> codec;
 };
 
+struct Goody {
+    std::optional<int> id;
+    std::optional<std::string> url;
+    std::optional<std::string> original_url;
+    std::optional<std::string> description;
+    std::optional<std::string> name;
+    std::optional<int> file_format_id;
+};
+
 struct Album {
     std::optional<std::string> id;
     std::optional<std::string> title;
@@ -118,14 +128,19 @@ struct Album {
     std::optional<std::string> product_url;
     std::optional<int64_t> released_at;
     std::optional<std::string> copyright;
+    std::optional<std::string> description;
+    std::optional<std::vector<Goody>> goodies;
     arc::json::Value product_sales_factors; // raw passthrough, null = absent
     std::optional<int> maximum_bit_depth;
     std::optional<double> maximum_sampling_rate;
     std::optional<int> maximum_channel_count;
 
-    // 5 = MP3, everything else = FLAC.
+    // Modern `file/url` full downloads are fragmented MP4 (M4A) for every
+    // format id, including FLAC audio and MP3-in-MP4. Direct preview downloads
+    // may still be native MP3/FLAC; the downloader chooses by MIME type.
     static const char *extension_for_format(int format_id) {
-        return format_id == 5 ? "mp3" : "flac";
+        (void)format_id;
+        return "m4a";
     }
 };
 
@@ -152,6 +167,10 @@ struct Track {
     std::optional<int> maximum_channel_count;
     std::optional<std::string> release_date_original;
     std::optional<std::string> release_date_stream;
+    std::optional<std::string> release_date_download;
+    std::optional<bool> previewable;
+    std::optional<bool> purchasable;
+    std::optional<bool> sampleable;
     std::optional<bool> parental_warning;
     arc::json::Value product_sales_factors;
 };
@@ -179,6 +198,12 @@ struct User {
     std::optional<Credential> credential;
     std::optional<Subscription> subscription;
     std::optional<std::string> display_name;
+    std::optional<std::string> email;
+    std::optional<std::string> login;
+    std::optional<std::string> country_code;
+    std::optional<std::string> language_code;
+    std::optional<std::string> zone;
+    std::optional<std::string> store;
 };
 
 struct PlaylistOwner {
@@ -194,6 +219,7 @@ struct Playlist {
     std::optional<int> tracks_count;
     std::optional<int> duration;
     std::optional<bool> is_public;
+    std::optional<bool> is_collaborative;
     std::optional<User> creator;
     std::optional<PlaylistOwner> owner;
     std::optional<Image> image;
@@ -244,6 +270,15 @@ struct FileUrl {
     std::optional<int> status;
     std::optional<std::string> message;
     std::optional<std::string> code;
+    // Modern DASH descriptor fields from `file/url` (full media responses).
+    std::optional<std::string> file_type;
+    std::optional<std::string> url_template;
+    std::optional<int> segments_count;
+    std::optional<int> channels_count;
+    std::optional<std::string> codec;
+    std::optional<std::string> secret_key_hex;
+    std::optional<std::string> audio_file_id;
+    std::optional<std::string> blob;
 };
 
 struct AlbumSearchResponse {
@@ -277,6 +312,174 @@ struct UserFavorites {
     std::optional<std::vector<int>> artist_ids;
     std::optional<std::vector<int>> album_ids;
     std::optional<std::vector<int>> track_ids;
+    std::optional<std::vector<int>> label_ids;
+    std::optional<std::vector<int>> award_ids;
+    std::optional<std::vector<std::string>> album_id_strings;
 };
+
+// --- Modern OAuth / API session models ------------------------------------
+
+struct OAuthTokens {
+    std::string token_type = "Bearer";
+    std::string access_token;
+    std::string refresh_token;
+    std::optional<int64_t> expires_in;
+};
+
+struct UserInfo {
+    std::string id;
+    std::string email;
+    std::string login;
+    std::string display_name;
+    std::string country_code;
+    std::string language_code;
+    std::string zone;
+    std::string store;
+};
+
+struct SessionInfo {
+    std::string session_id;
+    std::string profile;
+    std::string info;
+    int64_t expires_at = 0;
+};
+
+// --- Modern media descriptors / DASH --------------------------------------
+
+struct DashMediaDescriptor {
+    std::string file_type;
+    std::string track_id;
+    int format_id = 0;
+    std::optional<std::string> audio_file_id;
+    int sampling_rate = 0;
+    int bits_depth = 0;
+    int channels_count = 0;
+    std::string duration;
+    std::optional<int64_t> samples_count;
+    std::string mime_type;
+    std::string url_template;
+    int segments_count = 0;
+    std::optional<std::string> key_id;
+    std::string key;
+    std::string tracking_blob;
+};
+
+struct PreviewMediaFile {
+    int format_id = 0;
+    int duration = 0;
+    std::string url;
+    std::string mime_type;
+};
+
+struct PreviewMediaFiles {
+    std::string file_type;
+    std::string track_id;
+    std::vector<PreviewMediaFile> previews;
+    std::vector<std::string> restrictions;
+    std::string blob;
+};
+
+struct FullMediaFile {
+    int format_id = 0;
+    int bits_depth = 0;
+    int channels_count = 0;
+    int sampling_rate = 0;
+    int segments_count = 0;
+    std::string track_id;
+    std::string duration;
+    std::string mime_type;
+    std::optional<std::string> audio_file_id;
+    std::string codec;
+    std::string secret_key_hex;
+    std::vector<uint8_t> secret_key;
+    std::string url_template;
+    std::string tracking_blob;
+
+    std::string segment_url(int segment_index) const;
+};
+
+struct PreviewMediaResult {
+    std::string track_id;
+    int format_id = 0;
+    int duration = 0;
+    std::string mime_type;
+    std::string url;
+    std::string blob;
+};
+
+struct UnknownMediaFile {
+    std::string file_type;
+};
+
+using MediaFileResult =
+    std::variant<FullMediaFile, PreviewMediaResult, UnknownMediaFile>;
+
+struct BookletDownload {
+    std::string goody_id;
+    std::string source_field;
+    std::vector<uint8_t> pdf;
+};
+
+// --- Lyrics ---------------------------------------------------------------
+
+struct TranslationRequest {
+    std::string lyrics_url;
+    std::string lang;
+};
+
+struct LyricsUrlInfo {
+    std::string track_id;
+    std::string album_id;
+    std::string lyrics_url;
+    std::optional<TranslationRequest> translation;
+};
+
+struct LyricsWord {
+    std::string text;
+    int64_t start = 0;
+    int64_t end = 0;
+};
+
+struct LyricsLine {
+    std::string text;
+    std::optional<int64_t> start;
+    std::optional<int64_t> end;
+    std::vector<LyricsWord> words;
+};
+
+struct LyricsDocument {
+    std::string type;
+    std::string lang;
+    std::vector<LyricsLine> lines;
+    std::vector<LyricsWord> words;
+};
+
+struct LyricsPublisher {
+    std::vector<std::string> zones;
+    std::string copyright;
+};
+
+struct LyricsResponse {
+    std::string album_id;
+    std::string track_id;
+    std::vector<std::string> translation_langs;
+    std::optional<LyricsDocument> original;
+    std::optional<LyricsDocument> translation;
+    std::string writers;
+    std::vector<LyricsPublisher> publishers;
+};
+
+struct SelectedLyrics {
+    std::string copyright;
+    bool translation_available = false;
+    LyricsDocument document;
+};
+
+struct LyricsFetchResult {
+    LyricsUrlInfo urls;
+    LyricsResponse response;
+    std::optional<SelectedLyrics> selected;
+};
+
 
 } // namespace kb

@@ -38,6 +38,15 @@ std::optional<Image> picture(const json &j, const char *key) {
 
 } // namespace jsonu
 
+void from_json(const json &j, Goody &v) {
+    get_opt(j, "id", v.id);
+    get_opt(j, "url", v.url);
+    get_opt(j, "original_url", v.original_url);
+    get_opt(j, "description", v.description);
+    get_opt(j, "name", v.name);
+    get_opt(j, "file_format_id", v.file_format_id);
+}
+
 void from_json(const json &j, Image &v) {
     get_opt(j, "small", v.small);
     get_opt(j, "thumbnail", v.thumbnail);
@@ -117,6 +126,8 @@ void from_json(const json &j, Album &v) {
     get_opt(j, "product_url", v.product_url);
     get_opt(j, "released_at", v.released_at);
     get_opt(j, "copyright", v.copyright);
+    get_opt(j, "description", v.description);
+    get_opt(j, "goodies", v.goodies);
     v.product_sales_factors =
         present(j, "product_sales_factors") ? j.at("product_sales_factors") : json();
     get_opt(j, "maximum_bit_depth", v.maximum_bit_depth);
@@ -147,6 +158,10 @@ void from_json(const json &j, Track &v) {
     get_opt(j, "maximum_channel_count", v.maximum_channel_count);
     get_opt(j, "release_date_original", v.release_date_original);
     get_opt(j, "release_date_stream", v.release_date_stream);
+    get_opt(j, "release_date_download", v.release_date_download);
+    get_opt(j, "previewable", v.previewable);
+    get_opt(j, "purchasable", v.purchasable);
+    get_opt(j, "sampleable", v.sampleable);
     get_opt(j, "parental_warning", v.parental_warning);
     v.product_sales_factors =
         present(j, "product_sales_factors") ? j.at("product_sales_factors") : json();
@@ -175,6 +190,12 @@ void from_json(const json &j, User &v) {
     get_opt(j, "credential", v.credential);
     get_opt(j, "subscription", v.subscription);
     get_opt(j, "display_name", v.display_name);
+    get_opt(j, "email", v.email);
+    get_opt(j, "login", v.login);
+    get_opt(j, "country_code", v.country_code);
+    get_opt(j, "language_code", v.language_code);
+    get_opt(j, "zone", v.zone);
+    get_opt(j, "store", v.store);
 }
 
 void from_json(const json &j, PlaylistOwner &v) {
@@ -189,6 +210,7 @@ void from_json(const json &j, Playlist &v) {
     get_opt(j, "tracks_count", v.tracks_count);
     get_opt(j, "duration", v.duration);
     get_opt(j, "is_public", v.is_public);
+    get_opt(j, "is_collaborative", v.is_collaborative);
     get_opt(j, "creator", v.creator);
     get_opt(j, "owner", v.owner);
     get_opt(j, "image", v.image);
@@ -213,6 +235,13 @@ void from_json(const json &j, FileUrl &v) {
     get_opt(j, "status", v.status);
     get_opt(j, "message", v.message);
     v.code = jsonu::flexible_string_id(j, "code");
+    get_opt(j, "file_type", v.file_type);
+    get_opt(j, "url_template", v.url_template);
+    get_opt(j, "n_segments", v.segments_count);
+    get_opt(j, "n_channels", v.channels_count);
+    get_opt(j, "secret_key_hex", v.secret_key_hex);
+    get_opt(j, "audio_file_id", v.audio_file_id);
+    get_opt(j, "blob", v.blob);
 }
 
 void from_json(const json &j, AlbumSearchResponse &v) { j.at("albums").get_to(v.albums); }
@@ -237,6 +266,36 @@ void from_json(const json &j, UserFavorites &v) {
     get_opt(j, "artist_ids", v.artist_ids);
     get_opt(j, "album_ids", v.album_ids);
     get_opt(j, "track_ids", v.track_ids);
+    get_opt(j, "label_ids", v.label_ids);
+    get_opt(j, "award_ids", v.award_ids);
+    // Current /favorite/getUserFavoriteIds returns id arrays under plural
+    // keys; /favorite/getUserFavorites instead returns objects under the same
+    // keys, so only reinterpret them as ids when they are actually arrays.
+    auto id_list = [&](const char *key, std::optional<std::vector<int>> &out,
+                       std::optional<std::vector<std::string>> *strings = nullptr) {
+        if (out && !out->empty()) return;
+        const json *value = j.find(key);
+        if (!value || !value->is_array()) return;
+        std::vector<int> numeric;
+        std::vector<std::string> text;
+        for (const json &item : *value) {
+            if (item.is_string()) {
+                const std::string s = item.get<std::string>();
+                if (strings) text.push_back(s);
+                try { numeric.push_back(std::stoi(s)); } catch (...) {}
+            } else if (item.is_number_integer()) {
+                numeric.push_back(static_cast<int>(item.as_int64()));
+            }
+        }
+        if (strings && !text.empty()) *strings = std::move(text);
+        if (!numeric.empty()) out = std::move(numeric);
+    };
+    id_list("articles", v.article_ids);
+    id_list("artists", v.artist_ids);
+    id_list("albums", v.album_ids, &v.album_id_strings);
+    id_list("tracks", v.track_ids);
+    id_list("labels", v.label_ids);
+    id_list("awards", v.award_ids);
 }
 
 } // namespace kb

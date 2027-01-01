@@ -41,6 +41,7 @@ std::optional<Image> picture(const arc::json::Value &j, const char *key);
 
 } // namespace jsonu
 
+void from_json(const arc::json::Value &j, Goody &v);
 void from_json(const arc::json::Value &j, Image &v);
 void from_json(const arc::json::Value &j, Label &v);
 void from_json(const arc::json::Value &j, Genre &v);

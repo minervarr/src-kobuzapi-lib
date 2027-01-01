@@ -6,8 +6,6 @@
 #include <optional>
 #include <thread>
 
-#include "../core/signing.hh"
-
 namespace kb::api {
 
 namespace {
@@ -19,8 +17,6 @@ std::atomic<uint32_t> g_requests_per_minute{0};
 std::mutex g_last_call_mutex;
 std::optional<std::chrono::steady_clock::time_point> g_last_call;
 
-// Token-bucket style throttle: each caller reserves a slot spaced 60/rpm
-// seconds apart, then sleeps until its slot arrives.
 void throttle() {
     uint32_t rpm = g_requests_per_minute.load(std::memory_order_relaxed);
     if (rpm == 0) return;
@@ -43,63 +39,109 @@ void throttle() {
     }
 }
 
-std::string urlencoding(const std::string &s) {
-    static const char *hex = "0123456789ABCDEF";
-    std::string out;
-    for (unsigned char byte : s) {
-        if (byte == ' ') {
-            out += '+';
-        } else if ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
-                   (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' ||
-                   byte == '.' || byte == '~') {
-            out += static_cast<char>(byte);
-        } else {
-            out += '%';
-            out += hex[byte >> 4];
-            out += hex[byte & 0x0F];
-        }
+std::string join_url(const std::string &base_url, const std::string &endpoint) {
+    if (endpoint.empty()) return base_url;
+    if (base_url.empty()) return endpoint;
+    const bool base_slash = base_url.back() == '/';
+    const bool endpoint_slash = endpoint.front() == '/';
+    if (base_slash && endpoint_slash) return base_url + endpoint.substr(1);
+    if (!base_slash && !endpoint_slash) return base_url + "/" + endpoint;
+    return base_url + endpoint;
+}
+
+struct SignedRequest {
+    std::string url;
+    std::vector<std::pair<std::string, std::string>> form;
+    std::vector<std::string> headers;
+};
+
+SignedRequest prepare_request(const std::string &method,
+                              const std::string &base_url,
+                              const std::string &endpoint,
+                              Params params,
+                              Params form,
+                              const RequestAuth &auth) {
+    const std::string ts = timestamp();
+    const std::string sig =
+        compute_request_signature(method, endpoint, params, form,
+                                  std::stoll(ts), auth.app_secret);
+    Params query = params;
+    query.emplace_back("app_id", auth.app_id);
+    query.emplace_back("request_ts", ts);
+    query.emplace_back("request_sig", sig);
+
+    SignedRequest out;
+    out.url = build_url_with_params(join_url(base_url, endpoint), "", query);
+    out.form = std::move(form);
+    if (!auth.user_auth_token.empty()) {
+        out.headers.push_back("Authorization: Bearer " + auth.user_auth_token);
     }
     return out;
 }
 
-void append_signature(Params &params, const std::string &method, const std::string &endpoint,
-                      const RequestAuth &auth) {
-    params.emplace_back("app_id", auth.app_id);
-    params.emplace_back("request_ts", timestamp());
-    std::string sig = sign_request(method, endpoint, params, auth.app_secret);
-    params.emplace_back("request_sig", sig);
-}
-
-// GET with X-User-Auth-Token, throttled, retrying on 429 with exponential
-// backoff. Transport errors are returned immediately.
-Result<arc::HttpResponse> retry_with_backoff(const arc::HttpClient &client,
-                                            const std::string &url,
-                                            const std::string &user_auth_token) {
-    throttle();
-
+Result<arc::HttpResponse> get_with_retry(const arc::HttpClient &client,
+                                         const std::string &method,
+                                         const std::string &base_url,
+                                         const std::string &endpoint,
+                                         Params params, Params form,
+                                         const RequestAuth &auth) {
     std::optional<Error> last_error;
-    std::vector<std::string> headers{"X-User-Auth-Token: " + user_auth_token};
-
     for (uint32_t attempt = 0; attempt <= MAX_RETRIES; ++attempt) {
-        auto response = client.get(url, {}, headers);
+        throttle();
+        SignedRequest request =
+            prepare_request(method, base_url, endpoint, params, form, auth);
+        auto response = client.get(request.url, {}, request.headers);
         if (!response.ok()) return from_engine(response.error());
-
         if (response.value().status == 429) {
-            uint64_t delay = BASE_BACKOFF_MS << attempt;
-            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-            last_error = rate_limit_error("Rate limited, retry " + std::to_string(attempt) +
-                                          "/" + std::to_string(MAX_RETRIES));
+            if (attempt < MAX_RETRIES) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(BASE_BACKOFF_MS << attempt));
+            }
+            last_error = rate_limit_error("Rate limited, retry " +
+                                          std::to_string(attempt) + "/" +
+                                          std::to_string(MAX_RETRIES));
             continue;
         }
         return response.take();
     }
-
-    return last_error ? *last_error : rate_limit_error("retries exhausted");
+    return last_error ? *last_error
+                      : rate_limit_error("retries exhausted");
 }
 
-Result<std::string> execute_post(const arc::HttpClient &client, const std::string &base_url,
-                                 const std::string &endpoint, const Params &params) {
-    auto response = client.post_form(base_url + endpoint, params);
+std::string extract_error_message(const arc::json::Value &body,
+                                  std::string &code) {
+    if (!body.is_object()) return {};
+    auto scalar = [](const arc::json::Value &v) -> std::string {
+        if (v.is_string()) return v.get<std::string>();
+        if (v.is_number()) return v.dump();
+        return {};
+    };
+    std::string detail;
+    for (const char *key : {"message", "error_description", "error", "code", "status"}) {
+        if (const auto *v = body.find(key); v && !v->is_null()) {
+            if (std::string(key) == "code" && code.empty()) code = scalar(*v);
+            if (detail.empty()) detail = scalar(*v);
+        }
+    }
+    if (detail.empty()) {
+        if (const auto *errors = body.find("errors"); errors && !errors->is_null()) {
+            // Flatten nested error objects/arrays in a readable way.
+            if (errors->is_string()) detail = errors->get<std::string>();
+            else detail = errors->dump();
+        }
+    }
+    if (code.empty() && detail.empty() && body.contains("message")) {
+        detail = scalar(body.at("message"));
+    }
+    return detail;
+}
+
+Result<std::string> execute_post(const arc::HttpClient &client,
+                                 const std::string &url,
+                                 const Params &form,
+                                 const std::vector<std::string> &headers,
+                                 const std::string &endpoint) {
+    auto response = client.post_form(url, form, headers);
     if (!response.ok()) return from_engine(response.error());
     return handle_response(response.value(), endpoint);
 }
@@ -122,18 +164,19 @@ std::string truncate(const std::string &s, size_t max_len) {
     return s.substr(0, max_len) + "...";
 }
 
-std::string build_url_with_params(const std::string &base_url, const std::string &endpoint,
+std::string build_url_with_params(const std::string &base_url,
+                                  const std::string &endpoint,
                                   const Params &params) {
-    std::string url = base_url + endpoint;
+    std::string url = join_url(base_url, endpoint);
     if (!params.empty()) {
-        url += '?';
+        url += url.find('?') == std::string::npos ? '?' : '&';
         bool first = true;
         for (const auto &[key, value] : params) {
             if (!first) url += '&';
             first = false;
-            url += urlencoding(key);
+            url += percent_encode(key, false);
             url += '=';
-            url += urlencoding(value);
+            url += percent_encode(value, false);
         }
     }
     return url;
@@ -143,80 +186,84 @@ Result<std::string> handle_response(const arc::HttpResponse &response,
                                     const std::string &endpoint) {
     long status = response.status;
     const std::string &body = response.body;
-
     if (status >= 200 && status < 300) return body;
 
-    arc::json::Value err = arc::json::Value::parse(body, /*allow_exceptions=*/false);
+    arc::json::Value err = arc::json::Value::parse(body, false);
+    std::string code;
+    std::string message;
     if (!err.is_discarded() && err.is_object()) {
-        int code = err.value("code", 0);
-        std::string message = err.value("message", "Unknown error");
-
-        if (status == 404) {
-            std::string resource_type = endpoint;
-            while (!resource_type.empty() && resource_type.front() == '/') {
-                resource_type.erase(resource_type.begin());
-            }
-            return not_found_error(resource_type, message);
-        }
-        return api_error_response(code, message, std::to_string(status));
+        message = extract_error_message(err, code);
+        if (message.empty()) message = truncate(body, 200);
+    } else {
+        message = truncate(body, 200);
     }
+    if (message.empty()) message = "HTTP " + std::to_string(status);
 
-    return api_error_response(static_cast<int>(status), truncate(body, 200),
-                              std::to_string(status));
+    if (status == 404) {
+        return not_found_error(endpoint, message);
+    }
+    if (status == 429) {
+        Error e = rate_limit_error(message);
+        e.api_code = static_cast<int>(status);
+        return e;
+    }
+    if (status == 401 || status == 403) {
+        Error e = auth_error(message);
+        e.api_code = static_cast<int>(status);
+        return e;
+    }
+    int api_code = 0;
+    if (!code.empty()) {
+        try { api_code = std::stoi(code); } catch (...) {}
+    }
+    if (api_code == 0) api_code = static_cast<int>(status);
+    return api_error_response(api_code, message, std::to_string(status));
 }
 
-Result<std::string> signed_get_raw(const arc::HttpClient &client, const std::string &base_url,
+Result<std::string> signed_get_raw(const arc::HttpClient &client,
+                                   const std::string &base_url,
                                    const std::string &endpoint, Params params,
                                    const RequestAuth &auth) {
-    append_signature(params, "GET", endpoint, auth);
-
-    std::string url = build_url_with_params(base_url, endpoint, params);
-    auto response = retry_with_backoff(client, url, auth.user_auth_token);
+    auto response = get_with_retry(client, "GET", base_url, endpoint,
+                                   std::move(params), {}, auth);
     if (!response.ok()) return response.error();
-
     return handle_response(response.value(), endpoint);
 }
 
-Result<std::string> post_raw(const arc::HttpClient &client, const std::string &base_url,
+Result<std::string> post_raw(const arc::HttpClient &client,
+                             const std::string &base_url,
                              const std::string &endpoint, Params params,
-                             const std::string &app_id, const std::string &user_auth_token) {
-    params.emplace_back("app_id", app_id);
-    if (!user_auth_token.empty()) {
-        params.emplace_back("user_auth_token", user_auth_token);
-    }
-    return execute_post(client, base_url, endpoint, params);
+                             const std::string &app_id,
+                             const std::string &user_auth_token) {
+    Params query{{"app_id", app_id}};
+    if (!user_auth_token.empty()) query.emplace_back("user_auth_token", user_auth_token);
+    std::string url = build_url_with_params(join_url(base_url, endpoint), "", query);
+    return execute_post(client, url, params, {}, endpoint);
 }
 
-Result<std::string> signed_post_raw(const arc::HttpClient &client, const std::string &base_url,
+Result<std::string> signed_post_raw(const arc::HttpClient &client,
+                                    const std::string &base_url,
                                     const std::string &endpoint, Params params,
                                     const RequestAuth &auth) {
-    params.emplace_back("user_auth_token", auth.user_auth_token);
-    append_signature(params, "POST", endpoint, auth);
-    return execute_post(client, base_url, endpoint, params);
+    SignedRequest request =
+        prepare_request("POST", base_url, endpoint, {}, params, auth);
+    return execute_post(client, request.url, request.form, request.headers,
+                        endpoint);
 }
 
 Result<FileUrl> get_track_file_url_raw(const arc::HttpClient &client,
-                                       const std::string &base_url, const RequestAuth &auth,
+                                       const std::string &base_url,
+                                       const RequestAuth &auth,
                                        std::int64_t track_id, int format_id) {
-    std::string ts = timestamp();
-    std::string sig = sign_track_file_url(format_id, track_id, ts, auth.app_secret);
-
     Params params{
         {"track_id", std::to_string(track_id)},
         {"format_id", std::to_string(format_id)},
         {"intent", "stream"},
-        {"request_ts", ts},
-        {"request_sig", sig},
-        {"app_id", auth.app_id},
     };
-
-    std::string url = build_url_with_params(base_url, "/track/getFileUrl", params);
-    auto response = retry_with_backoff(client, url, auth.user_auth_token);
-    if (!response.ok()) return response.error();
-
-    auto body = handle_response(response.value(), "/track/getFileUrl");
-    if (!body.ok()) return body.error();
-    return parse_json<FileUrl>(body.value());
+    auto raw = signed_get_raw(client, base_url, "/track/getFileUrl",
+                              std::move(params), auth);
+    if (!raw.ok()) return raw.error();
+    return parse_json<FileUrl>(raw.value());
 }
 
 } // namespace kb::api

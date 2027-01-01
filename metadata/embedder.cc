@@ -3,14 +3,18 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <fstream>
 #include <set>
 
 #include "arc/tag.hh"
+#include "mp4_tag.hh"
 #include "performers.hh"
 
 namespace kb {
 
 namespace {
+
+enum class AudioContainer { Flac, Mp3, Mp4, Unknown };
 
 bool ends_with_icase(const std::string &s, const char *suffix) {
     std::string lower;
@@ -20,20 +24,38 @@ bool ends_with_icase(const std::string &s, const char *suffix) {
            lower.compare(lower.size() - suf.size(), suf.size(), suf) == 0;
 }
 
+AudioContainer detect_container(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    unsigned char head[12] = {};
+    if (in) in.read(reinterpret_cast<char *>(head), sizeof(head));
+    const std::streamsize n = in ? in.gcount() : 0;
+    if (n >= 4 && head[0] == 'f' && head[1] == 'L' && head[2] == 'a' &&
+        head[3] == 'C') {
+        return AudioContainer::Flac;
+    }
+    if (n >= 3 && head[0] == 'I' && head[1] == 'D' && head[2] == '3') {
+        return AudioContainer::Mp3;
+    }
+    if (n >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0) {
+        return AudioContainer::Mp3;
+    }
+    if (n >= 8 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' &&
+        head[7] == 'p') {
+        return AudioContainer::Mp4;
+    }
+    if (ends_with_icase(path, ".m4a") || ends_with_icase(path, ".mp4")) {
+        return AudioContainer::Mp4;
+    }
+    if (ends_with_icase(path, ".mp3")) return AudioContainer::Mp3;
+    if (ends_with_icase(path, ".flac")) return AudioContainer::Flac;
+    return AudioContainer::Unknown;
+}
+
 std::string trim(const std::string &s) {
     size_t begin = s.find_first_not_of(" \t\r\n");
     if (begin == std::string::npos) return {};
     size_t end = s.find_last_not_of(" \t\r\n");
     return s.substr(begin, end - begin + 1);
-}
-
-std::string replace_all(std::string s, const std::string &from, const std::string &to) {
-    size_t pos = 0;
-    while ((pos = s.find(from, pos)) != std::string::npos) {
-        s.replace(pos, from.size(), to);
-        pos += to.size();
-    }
-    return s;
 }
 
 std::string join(const std::vector<std::string> &v, const std::string &sep) {
@@ -43,6 +65,24 @@ std::string join(const std::vector<std::string> &v, const std::string &sep) {
         out += v[i];
     }
     return out;
+}
+
+std::string clean_performers_text(const std::string &raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool pending_space = false;
+    for (char c : raw) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            pending_space = !out.empty();
+            continue;
+        }
+        if (pending_space) {
+            out.push_back(' ');
+            pending_space = false;
+        }
+        out.push_back(c);
+    }
+    return trim(out);
 }
 
 void push(arc::TagData &tags, const char *key, std::string value) {
@@ -139,7 +179,7 @@ std::pair<std::optional<std::string>, std::optional<unsigned>> timestamp_to_date
     int64_t m = (mp < 10) ? mp + 3 : mp - 9;
     if (m <= 2) y += 1;
 
-    char buf[16];
+    char buf[64];
     std::snprintf(buf, sizeof(buf), "%04lld-%02lld-%02lld", static_cast<long long>(y),
                   static_cast<long long>(m), static_cast<long long>(d));
     return {std::string(buf), y > 0 ? std::optional<unsigned>(static_cast<unsigned>(y))
@@ -161,14 +201,14 @@ std::pair<std::optional<std::string>, std::optional<unsigned>> determine_primary
 // FLAC: YEAR + DATE. MP3: DATE (TDRC) carries the year, RELEASEDATE (TDRL)
 // the full date — mirroring the lofty ItemKey selection.
 void apply_dates(arc::TagData &tags, const ComprehensiveMetadata &meta,
-                 const MetadataConfig &config, bool is_flac) {
+                 const MetadataConfig &config, bool is_flac, bool is_mp4) {
     auto [date_full, year] = determine_primary_date(meta);
     if (config.is_enabled(MetadataField::ReleaseYear) && year) {
-        push(tags, is_flac ? "YEAR" : "DATE", std::to_string(*year));
+        push(tags, (is_flac || is_mp4) ? "YEAR" : "DATE", std::to_string(*year));
     }
     if (!config.is_enabled(MetadataField::ReleaseDate)) return;
     if (date_full) {
-        push(tags, is_flac ? "DATE" : "RELEASEDATE", *date_full);
+        push(tags, (is_flac || is_mp4) ? "DATE" : "RELEASEDATE", *date_full);
     }
 }
 
@@ -189,11 +229,11 @@ std::string normalize_qobuz_url(const std::string &url) {
 }
 
 void apply_url(arc::TagData &tags, const ComprehensiveMetadata &meta,
-               const MetadataConfig &config, bool is_flac) {
+               const MetadataConfig &config, bool is_flac, bool is_mp4) {
     if (!config.is_enabled(MetadataField::Url) || !meta.product_url) return;
-    // FLAC gets the custom URL key (apply_flac_custom_keys); MP3 gets a
-    // commercial-information key (TXXX frame under TagLib).
-    if (!is_flac) {
+    // FLAC/MP4 get the custom URL key (apply_flac_custom_keys); MP3 gets a
+    // commercial-information TXXX frame.
+    if (!is_flac && !is_mp4) {
         push(tags, "COMMERCIALINFORMATIONURL", normalize_qobuz_url(*meta.product_url));
     }
 }
@@ -210,9 +250,7 @@ void apply_flac_custom_keys(arc::TagData &tags, const ComprehensiveMetadata &met
                             const MetadataConfig &config) {
     if (config.is_enabled(MetadataField::InvolvedPeople) && meta.performers &&
         !meta.performers->empty()) {
-        std::string formatted =
-            trim(replace_all(replace_all(*meta.performers, "\r\n", ". "), "\r", ". "));
-        push(tags, "INVOLVEDPEOPLE", std::move(formatted));
+        push(tags, "INVOLVEDPEOPLE", clean_performers_text(*meta.performers));
     }
     if (config.is_enabled(MetadataField::Explicit) && meta.parental_warning) {
         push(tags, "ITUNESADVISORY", *meta.parental_warning ? "1" : "0");
@@ -340,8 +378,8 @@ void apply_composer(arc::TagData &tags, const ComprehensiveMetadata &meta,
 }
 
 void apply_producer(arc::TagData &tags, const ComprehensiveMetadata &meta,
-                    const MetadataConfig &config, bool is_flac) {
-    if (!config.is_enabled(MetadataField::Producer) || !is_flac || !meta.performers) return;
+                    const MetadataConfig &config, bool rich) {
+    if (!config.is_enabled(MetadataField::Producer) || !rich || !meta.performers) return;
     for (auto &producer : extract_producers_from_performers(*meta.performers)) {
         push(tags, "PRODUCER", std::move(producer));
     }
@@ -352,7 +390,12 @@ void apply_cover_art(arc::TagData &tags, const ComprehensiveMetadata &meta,
     if (!config.is_enabled(MetadataField::CoverArt) || !meta.cover_art_data) return;
     arc::CoverArt cover;
     cover.mime_type = "image/jpeg";
-    cover.data = *meta.cover_art_data;
+    const auto &data = *meta.cover_art_data;
+    if (data.size() >= 8 && data[0] == 0x89 && data[1] == 0x50 &&
+        data[2] == 0x4e && data[3] == 0x47) {
+        cover.mime_type = "image/png";
+    }
+    cover.data = data;
     tags.cover = std::move(cover);
 }
 
@@ -361,7 +404,13 @@ void apply_cover_art(arc::TagData &tags, const ComprehensiveMetadata &meta,
 Result<void> embed_metadata_in_file(const std::string &path,
                                     const ComprehensiveMetadata &meta,
                                     const MetadataConfig &config) {
-    bool is_flac = !ends_with_icase(path, ".mp3");
+    const AudioContainer container = detect_container(path);
+    if (container == AudioContainer::Unknown) {
+        return metadata_error("unsupported or unrecognized audio container: " + path);
+    }
+    const bool is_flac = container == AudioContainer::Flac;
+    const bool is_mp4 = container == AudioContainer::Mp4;
+    const bool rich = is_flac || is_mp4;
 
     arc::TagData tags;
     tags.clear_existing = true;
@@ -369,20 +418,22 @@ Result<void> embed_metadata_in_file(const std::string &path,
     apply_title(tags, meta, config);
     apply_album(tags, meta, config);
     apply_album_artist(tags, meta, config, is_flac);
-    apply_artist(tags, meta, config, is_flac);
+    apply_artist(tags, meta, config, rich);
     apply_composer(tags, meta, config, is_flac);
-    apply_producer(tags, meta, config, is_flac);
+    apply_producer(tags, meta, config, rich);
     apply_label(tags, meta, config);
     apply_genre(tags, meta, config);
     apply_track_numbers(tags, meta, config);
     apply_disc_numbers(tags, meta, config);
     apply_copyright(tags, meta, config);
     apply_isrc(tags, meta, config);
-    apply_dates(tags, meta, config, is_flac);
-    apply_url(tags, meta, config, is_flac);
+    apply_dates(tags, meta, config, is_flac, is_mp4);
+    apply_url(tags, meta, config, is_flac, is_mp4);
     apply_media_type(tags, meta, config);
     apply_cover_art(tags, meta, config);
-    if (is_flac) apply_flac_custom_keys(tags, meta, config);
+    if (rich) apply_flac_custom_keys(tags, meta, config);
+
+    if (is_mp4) return write_mp4_tags(path, tags);
 
     auto result = arc::write_tags(path, tags);
     if (!result.ok()) return from_engine(result.error());

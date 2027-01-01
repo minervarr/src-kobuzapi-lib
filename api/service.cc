@@ -1,149 +1,436 @@
 #include "service.hh"
 
-#include <future>
-#include <type_traits>
+#include <cctype>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
 
-#include "arc/hash.hh"
 #include "arc/log.hh"
 #include "../core/credentials.hh"
 #include "../core/json.hh"
+#include "../core/signing.hh"
+#include "kbproto/client.hpp"
+#include "kbproto/error.hpp"
+#include "kbproto/models.hpp"
+#include "kbproto/signing.hpp"
+#include "transport.hh"
 
 namespace kb {
 
-namespace {
-
-constexpr const char *BASE_URL = "https://www.qobuz.com/api.json/0.2";
-constexpr const char *BROWSER_UA =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/110.0";
-
-arc::HttpClient::Options api_client_options(const std::string &app_id,
-                                           const std::string &ca_bundle_path) {
-    arc::HttpClient::Options opts;
-    opts.user_agent = BROWSER_UA;
-    opts.default_headers = {"x-app-id: " + app_id};
-    opts.ca_bundle_path = ca_bundle_path;
-    opts.connect_timeout_ms = 10000;
-    return opts;
-}
-
-arc::HttpClient::Options cdn_client_options(const std::string &ca_bundle_path) {
-    arc::HttpClient::Options opts;
-    opts.ca_bundle_path = ca_bundle_path;
-    opts.connect_timeout_ms = 10000;
-    // Qobuz's CDN throttles per connection, not per client: a cold track
-    // serves at ~650 KB/s over one connection but ~3.4 MB/s across four ranges
-    // of that same file. Only the CDN client gets this — API responses are a
-    // few KB and segmenting them would cost a probe request for nothing.
-    //
-    // 8 is a request, not an allocation: HttpClient's global budget still caps
-    // total transfer sockets at 16, so four concurrent tracks get about four
-    // connections each, and an album down to its last track gets all eight
-    // instead of leaving the link idle. Measured scaling on cold files is
-    // 3.5 MB/s at 4 connections, 7.1 at 8, 10.3 at 16, 12.0 at 32 — 16 is the
-    // knee, which is where the budget sits.
-    opts.max_segments = 8;
-    return opts;
-}
-
-// Subset of the login response the auth flow needs.
-struct LoginResponse {
-    std::optional<std::string> user_auth_token;
-    std::optional<int64_t> user_id;
-    std::optional<std::string> country_code;
+struct QobuzServiceState {
+    mutable std::recursive_mutex mutex;
+    std::string base_url;
+    std::string ca_bundle_path;
+    std::string env_path;
+    std::string app_id;
+    std::string app_secret;
+    std::string oauth_secret;
+    std::shared_ptr<arc::HttpClient> api_client;
+    std::shared_ptr<arc::HttpClient> cdn_client;
+    std::shared_ptr<CurlHttpClient> transport_client;
+    std::shared_ptr<CurlHttpClient> safe_cdn_client;
+    std::unique_ptr<ArcTransport> transport;
+    std::unique_ptr<kbproto::QobuzClient> client;
+    std::function<void(const std::string &, const std::string &)> listener;
+    bool healed = false;
 };
 
-void from_json(const arc::json::Value &j, LoginResponse &v) {
-    jsonu::get_opt(j, "user_auth_token", v.user_auth_token);
-    if (jsonu::present(j, "user")) {
-        const auto &user = j.at("user");
-        jsonu::get_opt(user, "id", v.user_id);
-        jsonu::get_opt(user, "country_code", v.country_code);
+namespace {
+
+std::string lower_copy(std::string s) {
+    for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool contains_icase(const std::string &haystack, const char *needle) {
+    return lower_copy(haystack).find(lower_copy(needle)) != std::string::npos;
+}
+
+bool is_signature_error(const kbproto::Error &error) {
+    const int status = error.http_status();
+    if (status != 0 && status != 400 && status != 401) return false;
+    const std::string message = error.what();
+    return contains_icase(message, "signature") ||
+           contains_icase(message, "request_sig");
+}
+
+Error map_proto_error(const kbproto::Error &error) {
+    const int status = error.http_status();
+    const std::string message = error.what();
+    switch (error.kind()) {
+        case kbproto::ErrorKind::Configuration:
+            return initialization_error(message);
+        case kbproto::ErrorKind::InvalidArgument:
+            return invalid_parameter_error(message);
+        case kbproto::ErrorKind::Transport: {
+            Error out = make_error(ErrorCode::Http, "HTTP request failed: " + message,
+                                   status);
+            out.retryable_network = true;
+            return out;
+        }
+        case kbproto::ErrorKind::Json:
+            return parse_error(message);
+        case kbproto::ErrorKind::Crypto:
+            return crypto_error(message);
+        case kbproto::ErrorKind::MalformedResponse:
+            return unexpected_response_error(message);
+        case kbproto::ErrorKind::UnsupportedMedia:
+            return unsupported_media_error(message);
+        case kbproto::ErrorKind::InvalidCredentials: {
+            Error out = auth_error(message);
+            out.api_code = status != 0 ? status : 401;
+            return out;
+        }
+        case kbproto::ErrorKind::ExpiredRequest:
+            return make_error(ErrorCode::ApiErrorResponse,
+                              "API error 400: " + message + " (status 400)", 400);
+        case kbproto::ErrorKind::UserAuthRequired:
+        case kbproto::ErrorKind::AccessTokenExpired:
+        case kbproto::ErrorKind::SessionAuthRequired:
+        case kbproto::ErrorKind::RefreshTokenInvalid: {
+            Error out = auth_error(message);
+            out.api_code = status != 0 ? status : 401;
+            return out;
+        }
+        case kbproto::ErrorKind::Api:
+        default: {
+            if (status == 404) return not_found_error("resource", message);
+            if (status == 429) {
+                Error out = rate_limit_error(message);
+                out.api_code = status;
+                return out;
+            }
+            if (status == 401 || status == 403) {
+                Error out = auth_error(message);
+                out.api_code = status;
+                return out;
+            }
+            int code = status;
+            if (!error.code().empty()) {
+                try { code = std::stoi(error.code()); } catch (...) {}
+            }
+            return api_error_response(code, message,
+                                      std::to_string(status == 0 ? code : status));
+        }
     }
 }
 
-void push_pagination_params(api::Params &params, std::optional<int> limit,
-                            std::optional<int> offset) {
-    if (limit) params.emplace_back("limit", std::to_string(*limit));
-    if (offset) params.emplace_back("offset", std::to_string(*offset));
+std::string normalize_base_url(std::string url) {
+    while (!url.empty() && url.back() == '/') url.pop_back();
+    return url;
 }
 
-// Qobuz's reply when the app_secret no longer matches the app_id:
-// 400 "Invalid Request Signature parameter (request_sig)".
-bool is_signature_error(const Error &error) {
-    return error.code == ErrorCode::ApiErrorResponse && error.api_code == 400 &&
-           error.message.find("request_sig") != std::string::npos;
+kbproto::ClientConfig make_client_config(const QobuzServiceState &state) {
+    kbproto::ClientConfig cfg = kbproto::ClientConfig::official();
+    cfg.base_url = normalize_base_url(state.base_url) + "/";
+    cfg.app_id = state.app_id;
+    cfg.app_secret = state.app_secret;
+    cfg.oauth_secret = state.oauth_secret;
+    return cfg;
 }
 
-std::string trim_copy(const std::string &s) {
-    size_t begin = s.find_first_not_of(" \t\r\n");
-    if (begin == std::string::npos) return {};
-    size_t end = s.find_last_not_of(" \t\r\n");
-    return s.substr(begin, end - begin + 1);
+void create_client_locked(QobuzServiceState &state) {
+    state.transport = std::make_unique<ArcTransport>(state.transport_client);
+    state.client = std::make_unique<kbproto::QobuzClient>(
+        *state.transport, make_client_config(state));
+}
+
+bool heal_credentials_locked(QobuzServiceState &state) {
+    if (state.healed) return false;
+    const bool already_official =
+        state.app_id == kOfficialAppId &&
+        state.app_secret == kOfficialAppSecret &&
+        state.oauth_secret == kOfficialOAuthSecret;
+    if (already_official) {
+        state.healed = true;
+        return false;
+    }
+
+    const std::optional<kbproto::OAuthTokens> tokens =
+        state.client ? state.client->tokens() : std::nullopt;
+    const std::optional<kbproto::UserInfo> user =
+        state.client ? state.client->user() : std::nullopt;
+
+    state.app_id = kOfficialAppId;
+    state.app_secret = kOfficialAppSecret;
+    state.oauth_secret = kOfficialOAuthSecret;
+    create_client_locked(state);
+    if (tokens) state.client->set_tokens(*tokens);
+    if (user) state.client->set_user(*user);
+    state.healed = true;
+
+    if (!state.env_path.empty()) {
+        auto saved = save_app_credentials(state.env_path, state.app_id,
+                                          state.app_secret);
+        if (!saved.ok()) {
+            ARC_LOGW("could not persist refreshed app credentials: %s",
+                     saved.error().message.c_str());
+        }
+    }
+    if (state.listener) state.listener(state.app_id, state.app_secret);
+    ARC_LOGI("adopted current official Qobuz application credentials");
+    return true;
+}
+
+template <typename T, typename Fn>
+Result<T> call_proto(const std::shared_ptr<QobuzServiceState> &state, Fn &&fn) {
+    std::lock_guard<std::recursive_mutex> lock(state->mutex);
+    try {
+        return Result<T>(fn(*state->client));
+    } catch (const kbproto::Error &error) {
+        if (is_signature_error(error) && heal_credentials_locked(*state)) {
+            try {
+                return Result<T>(fn(*state->client));
+            } catch (const kbproto::Error &second) {
+                return map_proto_error(second);
+            }
+        }
+        return map_proto_error(error);
+    } catch (const std::exception &error) {
+        return unexpected_response_error(error.what());
+    }
+}
+
+template <typename Fn>
+Result<void> call_proto_void(const std::shared_ptr<QobuzServiceState> &state,
+                             Fn &&fn) {
+    auto result = call_proto<bool>(state, [&](kbproto::QobuzClient &client) {
+        fn(client);
+        return true;
+    });
+    if (!result.ok()) return result.error();
+    return {};
+}
+
+template <typename T>
+Result<T> parse_kb_json(const kbproto::Json &json) {
+    return parse_json<T>(json.dump());
+}
+
+OAuthTokens convert_tokens(const kbproto::OAuthTokens &t) {
+    OAuthTokens out;
+    out.token_type = t.token_type;
+    out.access_token = t.access_token;
+    out.refresh_token = t.refresh_token;
+    out.expires_in = t.expires_in;
+    return out;
+}
+
+kbproto::OAuthTokens convert_tokens(const OAuthTokens &t) {
+    kbproto::OAuthTokens out;
+    out.token_type = t.token_type;
+    out.access_token = t.access_token;
+    out.refresh_token = t.refresh_token;
+    out.expires_in = t.expires_in;
+    return out;
+}
+
+SessionInfo convert_session(const kbproto::SessionInfo &s) {
+    SessionInfo out;
+    out.session_id = s.session_id;
+    out.profile = s.profile;
+    out.info = s.info;
+    out.expires_at = s.expires_at;
+    return out;
+}
+
+LyricsWord convert_lyrics_word(const kbproto::LyricsWord &w) {
+    return LyricsWord{w.text, w.start, w.end};
+}
+
+LyricsLine convert_lyrics_line(const kbproto::LyricsLine &l) {
+    LyricsLine out;
+    out.text = l.text;
+    out.start = l.start;
+    out.end = l.end;
+    for (const auto &w : l.words) out.words.push_back(convert_lyrics_word(w));
+    return out;
+}
+
+LyricsDocument convert_lyrics_document(const kbproto::LyricsDocument &d) {
+    LyricsDocument out;
+    out.type = d.type;
+    out.lang = d.lang;
+    for (const auto &l : d.lines) out.lines.push_back(convert_lyrics_line(l));
+    for (const auto &w : d.words) out.words.push_back(convert_lyrics_word(w));
+    return out;
+}
+
+LyricsResponse convert_lyrics_response(const kbproto::LyricsResponse &r) {
+    LyricsResponse out;
+    out.album_id = r.album_id;
+    out.track_id = r.track_id;
+    out.translation_langs = r.translation_langs;
+    if (r.original) out.original = convert_lyrics_document(*r.original);
+    if (r.translation) out.translation = convert_lyrics_document(*r.translation);
+    out.writers = r.writers;
+    for (const auto &p : r.publishers) {
+        out.publishers.push_back(LyricsPublisher{p.zones, p.copyright});
+    }
+    return out;
+}
+
+LyricsUrlInfo convert_lyrics_urls(const kbproto::LyricsUrlInfo &u) {
+    LyricsUrlInfo out;
+    out.track_id = u.track_id;
+    out.album_id = u.album_id;
+    out.lyrics_url = u.lyrics_url;
+    if (u.translation) {
+        out.translation = TranslationRequest{u.translation->lyrics_url,
+                                             u.translation->lang};
+    }
+    return out;
+}
+
+FullMediaFile convert_full_media(const kbproto::FullMediaFile &f) {
+    FullMediaFile out;
+    out.format_id = f.format_id;
+    out.bits_depth = f.bits_depth;
+    out.channels_count = f.channels_count;
+    out.sampling_rate = f.sampling_rate;
+    out.segments_count = f.segments_count;
+    out.track_id = f.track_id;
+    out.duration = f.duration;
+    out.mime_type = f.mime_type;
+    out.audio_file_id = f.audio_file_id;
+    out.codec = f.codec;
+    out.secret_key_hex = f.secret_key_hex;
+    out.secret_key = f.secret_key;
+    out.url_template = f.url_template;
+    out.tracking_blob = f.tracking_blob;
+    return out;
+}
+
+PreviewMediaResult convert_preview_media(const kbproto::PreviewMediaResult &p) {
+    PreviewMediaResult out;
+    out.track_id = p.track_id;
+    out.format_id = p.format_id;
+    out.duration = p.duration;
+    out.mime_type = p.mime_type;
+    out.url = p.url;
+    out.blob = p.blob;
+    return out;
+}
+
+MediaFileResult convert_media_result(const kbproto::MediaFileResult &result) {
+    if (const auto *full = std::get_if<kbproto::FullMediaFile>(&result)) {
+        return convert_full_media(*full);
+    }
+    if (const auto *preview = std::get_if<kbproto::PreviewMediaResult>(&result)) {
+        return convert_preview_media(*preview);
+    }
+    if (const auto *unknown = std::get_if<kbproto::UnknownMediaFile>(&result)) {
+        return UnknownMediaFile{unknown->file_type};
+    }
+    return UnknownMediaFile{};
+}
+
+UserInfo user_info_from_json(const arc::json::Value &root) {
+    UserInfo info;
+    auto get_str = [&](const char *key) -> std::string {
+        if (!root.is_object()) return {};
+        const auto *v = root.find(key);
+        if (!v || v->is_null()) return {};
+        if (v->is_string()) return v->get<std::string>();
+        if (v->is_number()) return v->dump();
+        return {};
+    };
+    info.id = get_str("id");
+    info.email = get_str("email");
+    info.login = get_str("login");
+    info.display_name = get_str("display_name");
+    if (info.display_name.empty()) info.display_name = get_str("login");
+    info.country_code = get_str("country_code");
+    if (info.country_code.empty()) info.country_code = get_str("country");
+    info.language_code = get_str("language_code");
+    info.zone = get_str("zone");
+    info.store = get_str("store");
+    return info;
+}
+
+std::optional<std::string> favorite_query_key(const std::string &item_type) {
+    const std::string t = lower_copy(item_type);
+    if (t == "album" || t == "albums") return std::string("album_ids");
+    if (t == "track" || t == "tracks") return std::string("track_ids");
+    if (t == "artist" || t == "artists") return std::string("artist_ids");
+    if (t == "label" || t == "labels") return std::string("label_ids");
+    if (t == "award" || t == "awards") return std::string("award_ids");
+    return std::nullopt;
 }
 
 } // namespace
 
+// --- Construction ---------------------------------------------------------
+
 Result<QobuzApiService> QobuzApiService::build_service(Config config) {
-    if (config.app_id.empty() || config.app_secret.empty()) {
-        return initialization_error("app_id and app_secret must be non-empty");
+    auto state = std::make_shared<QobuzServiceState>();
+    state->base_url = config.base_url.empty() ? std::string(kOfficialBaseUrl)
+                                              : normalize_base_url(std::move(config.base_url));
+    state->ca_bundle_path = std::move(config.ca_bundle_path);
+    state->env_path = std::move(config.env_path);
+    state->app_id = config.app_id.empty() ? std::string(kOfficialAppId)
+                                          : std::move(config.app_id);
+    state->app_secret = config.app_secret.empty()
+                            ? std::string(kOfficialAppSecret)
+                            : std::move(config.app_secret);
+    state->oauth_secret = config.oauth_secret.empty()
+                              ? std::string(kOfficialOAuthSecret)
+                              : std::move(config.oauth_secret);
+
+    if (!is_https_url(state->base_url)) {
+        return initialization_error("base_url must be an https URL");
+    }
+
+    arc::HttpClient::Options api_opts;
+    api_opts.user_agent = kOfficialUserAgentSuffix;
+    api_opts.default_headers = {
+        "X-Device-Platform: android",
+        "X-Device-Model: Android",
+        "X-App-Version: " + std::string(kOfficialAppVersion),
+    };
+    api_opts.ca_bundle_path = state->ca_bundle_path;
+    api_opts.connect_timeout_ms = 10000;
+
+    CurlHttpClient::Options transport_opts;
+    transport_opts.ca_bundle_path = state->ca_bundle_path;
+    transport_opts.connect_timeout_ms = 10000;
+    transport_opts.timeout_ms = 60000;
+    transport_opts.max_redirects = 5;
+    transport_opts.max_response_bytes = 32ull * 1024 * 1024;
+
+    CurlHttpClient::Options safe_cdn_opts;
+    safe_cdn_opts.user_agent = kOfficialUserAgentSuffix;
+    safe_cdn_opts.ca_bundle_path = state->ca_bundle_path;
+    safe_cdn_opts.connect_timeout_ms = 10000;
+    safe_cdn_opts.timeout_ms = 300000;
+    safe_cdn_opts.max_redirects = 5;
+    safe_cdn_opts.max_response_bytes = 64ull * 1024 * 1024;
+
+    arc::HttpClient::Options cdn_opts;
+    cdn_opts.user_agent = kOfficialUserAgentSuffix;
+    cdn_opts.ca_bundle_path = state->ca_bundle_path;
+    cdn_opts.connect_timeout_ms = 10000;
+    cdn_opts.max_segments = 8;
+
+    state->api_client = std::make_shared<arc::HttpClient>(std::move(api_opts));
+    state->transport_client =
+        std::make_shared<CurlHttpClient>(std::move(transport_opts));
+    state->safe_cdn_client =
+        std::make_shared<CurlHttpClient>(std::move(safe_cdn_opts));
+    state->cdn_client = std::make_shared<arc::HttpClient>(std::move(cdn_opts));
+
+    try {
+        std::lock_guard<std::recursive_mutex> lock(state->mutex);
+        create_client_locked(*state);
+    } catch (const kbproto::Error &error) {
+        return initialization_error(error.what());
     }
 
     QobuzApiService service;
-    service.base_url_ = BASE_URL;
-    service.creds_ = std::make_shared<CredentialState>();
-    service.creds_->app_id = std::move(config.app_id);
-    service.creds_->app_secret = std::move(config.app_secret);
-    service.ca_bundle_path_ = std::move(config.ca_bundle_path);
-    service.env_path_ = std::move(config.env_path);
-    service.rebuild_http_client();
+    service.state_ = state;
+    service.base_url_ = state->base_url;
     return service;
-}
-
-// Called on construction and after a refresh. The outgoing client is retired
-// rather than freed so references handed out by http_client() stay valid.
-void QobuzApiService::rebuild_http_client() {
-    {
-        std::lock_guard<std::mutex> lock(creds_->state_mutex);
-        if (creds_->api_client) creds_->retired_clients.push_back(creds_->api_client);
-        creds_->api_client = std::make_shared<arc::HttpClient>(
-            api_client_options(creds_->app_id, ca_bundle_path_));
-    }
-    if (!cdn_client_) {
-        cdn_client_ = std::make_shared<arc::HttpClient>(cdn_client_options(ca_bundle_path_));
-    }
-}
-
-std::string QobuzApiService::app_id() const {
-    std::lock_guard<std::mutex> lock(creds_->state_mutex);
-    return creds_->app_id;
-}
-
-std::string QobuzApiService::app_secret() const {
-    std::lock_guard<std::mutex> lock(creds_->state_mutex);
-    return creds_->app_secret;
-}
-
-std::shared_ptr<arc::HttpClient> QobuzApiService::api_client() const {
-    std::lock_guard<std::mutex> lock(creds_->state_mutex);
-    return creds_->api_client;
-}
-
-const arc::HttpClient &QobuzApiService::http_client() const { return *api_client(); }
-
-std::uint32_t QobuzApiService::credentials_generation() const {
-    std::lock_guard<std::mutex> lock(creds_->state_mutex);
-    return creds_->generation;
-}
-
-api::RequestAuth QobuzApiService::request_auth(const std::string &token) const {
-    std::lock_guard<std::mutex> lock(creds_->state_mutex);
-    return api::RequestAuth{creds_->app_id, creds_->app_secret, token};
-}
-
-void QobuzApiService::set_credentials_listener(
-    std::function<void(const std::string &, const std::string &)> cb) {
-    std::lock_guard<std::mutex> lock(creds_->state_mutex);
-    creds_->listener = std::move(cb);
 }
 
 Result<QobuzApiService> QobuzApiService::with_credentials(Config config) {
@@ -152,109 +439,232 @@ Result<QobuzApiService> QobuzApiService::with_credentials(Config config) {
 
 Result<QobuzApiService> QobuzApiService::create(Config config) {
     if (config.app_id.empty() || config.app_secret.empty()) {
-        std::optional<std::pair<std::string, std::string>> creds;
+        std::optional<std::pair<std::string, std::string>> loaded;
         if (!config.env_path.empty()) {
-            auto loaded = load_app_credentials(config.env_path);
-            if (!loaded.ok()) return loaded.error();
-            creds = loaded.take();
+            auto result = load_app_credentials(config.env_path);
+            if (!result.ok()) return result.error();
+            loaded = result.take();
         }
-
-        if (!creds) {
-            ARC_LOGI("No .env credentials found, extracting from web player");
-            arc::HttpClient::Options opts;
-            opts.user_agent = "Mozilla/5.0";
-            opts.ca_bundle_path = config.ca_bundle_path;
-            arc::HttpClient plain(opts);
-
-            auto extracted = extract_from_web_player(plain);
-            if (!extracted.ok()) return extracted.error();
-            creds = extracted.take();
-
-            if (!config.env_path.empty()) {
-                auto saved = save_app_credentials(config.env_path, creds->first,
-                                                  creds->second);
-                if (!saved.ok()) return saved.error();
-            }
+        if (loaded) {
+            if (config.app_id.empty()) config.app_id = loaded->first;
+            if (config.app_secret.empty()) config.app_secret = loaded->second;
         }
-
-        config.app_id = creds->first;
-        config.app_secret = creds->second;
     }
     return build_service(std::move(config));
 }
 
+// --- Credentials / state --------------------------------------------------
+
+void QobuzApiService::set_credentials_listener(
+    std::function<void(const std::string &, const std::string &)> cb) {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    state_->listener = std::move(cb);
+}
+
+std::string QobuzApiService::app_id() const {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    return state_->app_id;
+}
+
+std::string QobuzApiService::app_secret() const {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    return state_->app_secret;
+}
+
+std::string QobuzApiService::oauth_secret() const {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    return state_->oauth_secret;
+}
+
+const arc::HttpClient &QobuzApiService::http_client() const {
+    return *state_->api_client;
+}
+
+const arc::HttpClient &QobuzApiService::cdn_client() const {
+    return *state_->cdn_client;
+}
+
+Result<arc::HttpResponse> QobuzApiService::cdn_get(const std::string &url) const {
+    return state_->safe_cdn_client->request("GET", url, {}, "");
+}
+
+api::RequestAuth QobuzApiService::request_auth(const std::string &token) const {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    return api::RequestAuth{state_->app_id, state_->app_secret, token};
+}
+
+void QobuzApiService::set_tokens(OAuthTokens tokens) {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    state_->client->set_tokens(convert_tokens(tokens));
+}
+
+std::optional<OAuthTokens> QobuzApiService::tokens() const {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    if (!state_->client->tokens()) return std::nullopt;
+    return convert_tokens(*state_->client->tokens());
+}
+
+Result<OAuthTokens> QobuzApiService::refresh_tokens() {
+    auto result = call_proto<kbproto::OAuthTokens>(
+        state_, [](kbproto::QobuzClient &client) { return client.refresh_tokens(); });
+    if (!result.ok()) return result.error();
+    return convert_tokens(result.value());
+}
+
+Result<SessionInfo> QobuzApiService::start_session() {
+    auto result = call_proto<kbproto::SessionInfo>(
+        state_, [](kbproto::QobuzClient &client) { return client.start_session(); });
+    if (!result.ok()) return result.error();
+    return convert_session(result.value());
+}
+
+void QobuzApiService::clear_session() {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    state_->client->clear_session();
+}
+
+void QobuzApiService::set_auth_token(std::string token) {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    kbproto::OAuthTokens tokens;
+    tokens.token_type = "Bearer";
+    tokens.access_token = std::move(token);
+    state_->client->set_tokens(std::move(tokens));
+}
+
 Result<std::string> QobuzApiService::require_auth_token() const {
-    if (!user_auth_token_) {
-        return auth_error("Not authenticated. Call authenticate_with_getter() or login() first.");
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    const auto &tokens = state_->client->tokens();
+    if (!tokens || tokens->access_token.empty()) {
+        return auth_error(
+            "Not authenticated. Call authenticate_with_getter() or login() first.");
     }
-    return *user_auth_token_;
+    return tokens->access_token;
 }
 
-// --- Authentication
-
-Result<std::pair<std::string, int64_t>> QobuzApiService::login(const std::string &email,
-                                                               const std::string &password) {
-    ARC_LOGI("Attempting login");
-    std::string hashed = arc::md5_hex(password);
-
-    api::Params params{{"email", email}, {"password", hashed}};
-    auto client = api_client();
-    auto response = api::post<LoginResponse>(*client, base_url_, "/user/login",
-                                             std::move(params), app_id(), "");
-    if (!response.ok()) return response.error();
-
-    if (!response.value().user_auth_token) {
-        return auth_error("Login succeeded but no user_auth_token in response");
-    }
-    std::string token = *response.value().user_auth_token;
-    int64_t user_id = response.value().user_id.value_or(0);
-
-    set_auth_token(token);
-    ARC_LOGI("Login successful");
-    return std::make_pair(std::move(token), user_id);
+bool QobuzApiService::is_authenticated() const {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    const auto &tokens = state_->client->tokens();
+    return tokens && !tokens->access_token.empty();
 }
 
-Result<std::string> QobuzApiService::login_with_token(const std::string &user_id,
-                                                      const std::string &auth_token) {
-    ARC_LOGI("Attempting token login");
-
-    api::Params params{{"user_id", user_id}, {"user_auth_token", auth_token}};
-    auto client = api_client();
-    auto response = api::post<LoginResponse>(*client, base_url_, "/user/login",
-                                             std::move(params), app_id(), "");
-    if (!response.ok()) return response.error();
-
-    const LoginResponse &login = response.value();
-    if (!login.user_auth_token) {
-        return auth_error("Token login succeeded but no user_auth_token in response");
+Result<void> QobuzApiService::refresh_app_credentials() {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    const auto tokens = state_->client ? state_->client->tokens() : std::nullopt;
+    const auto user = state_->client ? state_->client->user() : std::nullopt;
+    const bool changed = state_->app_id != kOfficialAppId ||
+                         state_->app_secret != kOfficialAppSecret ||
+                         state_->oauth_secret != kOfficialOAuthSecret;
+    state_->app_id = kOfficialAppId;
+    state_->app_secret = kOfficialAppSecret;
+    state_->oauth_secret = kOfficialOAuthSecret;
+    state_->healed = true;
+    create_client_locked(*state_);
+    if (tokens) state_->client->set_tokens(*tokens);
+    if (user) state_->client->set_user(*user);
+    if (!state_->env_path.empty()) {
+        auto saved = save_app_credentials(state_->env_path, state_->app_id,
+                                          state_->app_secret);
+        if (!saved.ok()) return saved.error();
     }
+    if (changed && state_->listener) {
+        state_->listener(state_->app_id, state_->app_secret);
+    }
+    return {};
+}
 
-    std::string country_code;
-    if (login.user_id) {
-        std::string returned_id = std::to_string(*login.user_id);
-        if (returned_id != user_id) {
-            return auth_error("User ID mismatch: requested " + user_id +
-                              " but API returned " + returned_id);
+Result<void> QobuzApiService::refresh_app_credentials(std::int64_t,
+                                                      int) {
+    return refresh_app_credentials();
+}
+
+// --- Authentication -------------------------------------------------------
+
+Result<std::pair<std::string, int64_t>> QobuzApiService::login(
+    const std::string &email, const std::string &password) {
+    auto result = call_proto<kbproto::LoginResponse>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.login(email, password);
+        });
+    if (!result.ok()) return result.error();
+    const auto &login = result.value();
+    if (!login.tokens || login.tokens->access_token.empty()) {
+        return auth_error("Login succeeded but no OAuth access token was returned");
+    }
+    int64_t user_id = 0;
+    if (login.user && !login.user->id.empty()) {
+        try { user_id = std::stoll(login.user->id); } catch (...) {}
+    }
+    return std::make_pair(login.tokens->access_token, user_id);
+}
+
+Result<std::string> QobuzApiService::login_with_token(
+    const std::string &user_id, const std::string &auth_token) {
+    if (auth_token.empty()) return auth_error("Auth token is empty");
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+
+    const auto previous_tokens = state_->client->tokens();
+    kbproto::OAuthTokens provisional;
+    provisional.token_type = "Bearer";
+    provisional.access_token = auth_token;
+    if (previous_tokens && previous_tokens->access_token == auth_token) {
+        provisional.refresh_token = previous_tokens->refresh_token;
+        provisional.expires_in = previous_tokens->expires_in;
+    }
+    state_->client->set_tokens(provisional);
+
+    auto restore = [&]() {
+        if (previous_tokens) {
+            state_->client->set_tokens(*previous_tokens);
+        } else {
+            kbproto::OAuthTokens empty;
+            state_->client->set_tokens(std::move(empty));
         }
-        country_code = login.country_code.value_or("");
-    }
+    };
 
-    set_auth_token(auth_token);
-    ARC_LOGI("Token login successful");
-    return country_code;
+    try {
+        kbproto::Json json = state_->client->user_get();
+        arc::json::Value parsed = arc::json::Value::parse(json.dump());
+        UserInfo info = user_info_from_json(parsed);
+        if (!user_id.empty() && !info.id.empty() && info.id != user_id) {
+            restore();
+            return auth_error("User ID mismatch: requested " + user_id +
+                              " but API returned " + info.id);
+        }
+        kbproto::UserInfo proto_user;
+        proto_user.id = info.id;
+        proto_user.email = info.email;
+        proto_user.login = info.login;
+        proto_user.display_name = info.display_name;
+        proto_user.country_code = info.country_code;
+        proto_user.language_code = info.language_code;
+        proto_user.zone = info.zone;
+        proto_user.store = info.store;
+        state_->client->set_user(std::move(proto_user));
+        return info.country_code;
+    } catch (const kbproto::Error &error) {
+        restore();
+        return map_proto_error(error);
+    } catch (const std::exception &error) {
+        restore();
+        return unexpected_response_error(error.what());
+    }
 }
 
 Result<void> QobuzApiService::authenticate_with_getter(
     const std::function<std::optional<std::string>(const char *)> &get_env) {
+    auto trim = [](std::string s) {
+        const char *ws = " \t\r\n";
+        const size_t a = s.find_first_not_of(ws);
+        if (a == std::string::npos) return std::string();
+        return s.substr(a, s.find_last_not_of(ws) - a + 1);
+    };
     auto user_id = get_env("QOBUZ_USER_ID");
     auto token = get_env("QOBUZ_USER_AUTH_TOKEN");
     if (user_id && token) {
-        ARC_LOGI("Using token-based authentication");
-        auto result = login_with_token(trim_copy(*user_id), trim_copy(*token));
+        auto result = login_with_token(trim(*user_id), trim(*token));
         if (!result.ok()) return result.error();
         return {};
     }
-
     auto email = get_env("QOBUZ_EMAIL");
     if (!email) email = get_env("QOBUZ_USERNAME");
     if (!email) {
@@ -263,310 +673,451 @@ Result<void> QobuzApiService::authenticate_with_getter(
             "credentials found");
     }
     auto password = get_env("QOBUZ_PASSWORD");
-    if (!password) {
-        return auth_error("QOBUZ_PASSWORD not found");
-    }
-
-    ARC_LOGI("Using email/password authentication");
-    auto result = login(trim_copy(*email), trim_copy(*password));
+    if (!password) return auth_error("QOBUZ_PASSWORD not found");
+    auto result = login(trim(*email), trim(*password));
     if (!result.ok()) return result.error();
     return {};
 }
 
-Result<void> QobuzApiService::refresh_credentials(
-    std::uint32_t seen_generation,
-    const std::function<bool(const arc::HttpClient &, const api::RequestAuth &)> &probe) const {
-    // Held across the scrape and the probes: a concurrent worker that hit the
-    // same signature failure waits here and then finds the generation already
-    // bumped, instead of fetching the ~9 MB bundle a second time.
-    std::lock_guard<std::mutex> refreshing(creds_->refresh_mutex);
+// --- Account --------------------------------------------------------------
 
-    {
-        std::lock_guard<std::mutex> lock(creds_->state_mutex);
-        if (creds_->generation != seen_generation) return {};
-        if (creds_->refreshed) {
-            return credentials_error("Credentials can only be refreshed once per session");
-        }
+Result<UserInfo> QobuzApiService::get_user() const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [](kbproto::QobuzClient &client) { return client.user_get(); });
+    if (!result.ok()) return result.error();
+    try {
+        arc::json::Value parsed = arc::json::Value::parse(result.value().dump());
+        return user_info_from_json(parsed);
+    } catch (const std::exception &error) {
+        return unexpected_response_error(error.what());
     }
-
-    ARC_LOGI("Refreshing app credentials from web player");
-    arc::HttpClient::Options opts;
-    opts.user_agent = "Mozilla/5.0";
-    opts.ca_bundle_path = ca_bundle_path_;
-    arc::HttpClient plain(opts);
-
-    auto extracted = extract_all_from_web_player(plain);
-    if (!extracted.ok()) return extracted.error();
-
-    const std::string &new_app_id = extracted.value().app_id;
-    const auto &candidates = extracted.value().app_secrets;
-
-    // The bundle ships one seed per timezone and the API accepts exactly one
-    // of them, so the candidates have to be tried against a real signed call.
-    std::string chosen;
-    if (!probe) {
-        chosen = candidates.front();
-    } else {
-        arc::HttpClient probe_client(api_client_options(new_app_id, ca_bundle_path_));
-        std::string token = user_auth_token_.value_or("");
-        for (const auto &candidate : candidates) {
-            if (probe(probe_client, api::RequestAuth{new_app_id, candidate, token})) {
-                chosen = candidate;
-                break;
-            }
-        }
-        if (chosen.empty()) {
-            return credentials_error("None of the " + std::to_string(candidates.size()) +
-                                     " app secrets in the web player bundle were accepted");
-        }
-    }
-
-    if (!env_path_.empty()) {
-        auto saved = save_app_credentials(env_path_, new_app_id, chosen);
-        if (!saved.ok()) return saved.error();
-    }
-
-    std::function<void(const std::string &, const std::string &)> listener;
-    {
-        std::lock_guard<std::mutex> lock(creds_->state_mutex);
-        creds_->app_id = new_app_id;
-        creds_->app_secret = chosen;
-        creds_->retired_clients.push_back(creds_->api_client);
-        creds_->api_client = std::make_shared<arc::HttpClient>(
-            api_client_options(new_app_id, ca_bundle_path_));
-        ++creds_->generation;
-        creds_->refreshed = true;
-        listener = creds_->listener;
-    }
-
-    ARC_LOGI("App credentials refreshed successfully");
-    // Outside the locks: the listener writes config.toml, and must not be
-    // able to re-enter the service while it holds them.
-    if (listener) listener(new_app_id, chosen);
-    return {};
 }
 
-Result<void> QobuzApiService::refresh_app_credentials() {
-    return refresh_credentials(credentials_generation(), nullptr);
-}
-
-Result<void> QobuzApiService::refresh_app_credentials(std::int64_t probe_track_id,
-                                                      int probe_format_id) {
-    return refresh_credentials(
-        credentials_generation(),
-        [&](const arc::HttpClient &client, const api::RequestAuth &auth) {
-            return api::get_track_file_url_raw(client, base_url_, auth, probe_track_id,
-                                               probe_format_id)
-                .ok();
+Result<arc::json::Value> QobuzApiService::get_artist_page(int artist_id) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.artist_page(std::to_string(artist_id));
         });
-}
-
-// --- Request helpers (content/mod.rs)
-
-Result<std::string> QobuzApiService::do_signed_get_raw(const std::string &endpoint,
-                                                       api::Params params) const {
-    auto token = require_auth_token();
-    if (!token.ok()) return token.error();
-    auto client = api_client();
-    return api::signed_get_raw(*client, base_url_, endpoint, std::move(params),
-                               request_auth(token.value()));
-}
-
-template <typename T>
-Result<T> QobuzApiService::search(const std::string &endpoint, const std::string &query,
-                                  std::optional<int> limit, std::optional<int> offset) const {
-    api::Params params{{"query", query}};
-    push_pagination_params(params, limit, offset);
-    return do_signed_get<T>(endpoint, std::move(params));
-}
-
-template <typename T, typename Id>
-Result<T> QobuzApiService::get_by_id(const std::string &endpoint, const char *id_field,
-                                     const Id &id,
-                                     const std::optional<std::string> &extra) const {
-    api::Params params;
-    if constexpr (std::is_convertible_v<Id, std::string>) {
-        params.emplace_back(id_field, id);
-    } else {
-        params.emplace_back(id_field, std::to_string(id));
+    if (!result.ok()) return result.error();
+    try {
+        return arc::json::Value::parse(result.value().dump());
+    } catch (const std::exception &error) {
+        return unexpected_response_error(error.what());
     }
-    if (extra) params.emplace_back("extra", *extra);
-    return do_signed_get<T>(endpoint, std::move(params));
 }
 
-// --- Search endpoints
+// --- Search ---------------------------------------------------------------
 
-Result<ItemSearchResult<std::shared_ptr<Album>>> QobuzApiService::search_albums(
-    const std::string &query, std::optional<int> limit, std::optional<int> offset) const {
-    auto resp = search<AlbumSearchResponse>("/album/search", query, limit, offset);
-    if (!resp.ok()) return resp.error();
-    return std::move(resp.value().albums);
+Result<SearchResult> QobuzApiService::search_catalog(
+    const std::string &query, std::optional<int> limit,
+    std::optional<int> offset) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.catalog_search(query, limit.value_or(10),
+                                         offset.value_or(0));
+        });
+    if (!result.ok()) return result.error();
+    return parse_kb_json<SearchResult>(result.value());
 }
 
-Result<ItemSearchResult<std::shared_ptr<Artist>>> QobuzApiService::search_artists(
-    const std::string &query, std::optional<int> limit, std::optional<int> offset) const {
-    auto resp = search<ArtistSearchResponse>("/artist/search", query, limit, offset);
-    if (!resp.ok()) return resp.error();
-    return std::move(resp.value().artists);
+Result<ItemSearchResult<std::shared_ptr<Album>>>
+QobuzApiService::search_albums(const std::string &query,
+                               std::optional<int> limit,
+                               std::optional<int> offset) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.album_search(query, limit.value_or(10),
+                                       offset.value_or(0));
+        });
+    if (!result.ok()) return result.error();
+    auto parsed = parse_kb_json<AlbumSearchResponse>(result.value());
+    if (!parsed.ok()) return parsed.error();
+    return std::move(parsed.value().albums);
 }
 
-Result<ItemSearchResult<std::shared_ptr<Track>>> QobuzApiService::search_tracks(
-    const std::string &query, std::optional<int> limit, std::optional<int> offset) const {
-    auto resp = search<TrackSearchResponse>("/track/search", query, limit, offset);
-    if (!resp.ok()) return resp.error();
-    return std::move(resp.value().tracks);
+Result<ItemSearchResult<std::shared_ptr<Artist>>>
+QobuzApiService::search_artists(const std::string &query,
+                                std::optional<int> limit,
+                                std::optional<int> offset) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.artist_search(query, limit.value_or(10),
+                                        offset.value_or(0));
+        });
+    if (!result.ok()) return result.error();
+    auto parsed = parse_kb_json<ArtistSearchResponse>(result.value());
+    if (!parsed.ok()) return parsed.error();
+    return std::move(parsed.value().artists);
 }
 
-Result<ItemSearchResult<std::shared_ptr<Playlist>>> QobuzApiService::search_playlists(
-    const std::string &query, std::optional<int> limit, std::optional<int> offset) const {
-    auto resp = search<PlaylistSearchResponse>("/playlist/search", query, limit, offset);
-    if (!resp.ok()) return resp.error();
-    return std::move(resp.value().playlists);
+Result<ItemSearchResult<std::shared_ptr<Track>>>
+QobuzApiService::search_tracks(const std::string &query,
+                               std::optional<int> limit,
+                               std::optional<int> offset) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.track_search(query, limit.value_or(10),
+                                       offset.value_or(0));
+        });
+    if (!result.ok()) return result.error();
+    auto parsed = parse_kb_json<TrackSearchResponse>(result.value());
+    if (!parsed.ok()) return parsed.error();
+    return std::move(parsed.value().tracks);
 }
 
-Result<SearchResult> QobuzApiService::search_catalog(const std::string &query,
-                                                     std::optional<int> limit,
-                                                     std::optional<int> offset) const {
-    // Rust runs the four searches concurrently with try_join!.
-    auto albums_f = std::async(std::launch::async,
-                               [&] { return search_albums(query, limit, offset); });
-    auto artists_f = std::async(std::launch::async,
-                                [&] { return search_artists(query, limit, offset); });
-    auto tracks_f = std::async(std::launch::async,
-                               [&] { return search_tracks(query, limit, offset); });
-    auto playlists_f = std::async(std::launch::async,
-                                  [&] { return search_playlists(query, limit, offset); });
-
-    auto albums = albums_f.get();
-    auto artists = artists_f.get();
-    auto tracks = tracks_f.get();
-    auto playlists = playlists_f.get();
-
-    if (!albums.ok()) return albums.error();
-    if (!artists.ok()) return artists.error();
-    if (!tracks.ok()) return tracks.error();
-    if (!playlists.ok()) return playlists.error();
-
-    SearchResult result;
-    result.albums = albums.take();
-    result.artists = artists.take();
-    result.tracks = tracks.take();
-    result.playlists = playlists.take();
-    return result;
+Result<ItemSearchResult<std::shared_ptr<Playlist>>>
+QobuzApiService::search_playlists(const std::string &query,
+                                  std::optional<int> limit,
+                                  std::optional<int> offset) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.playlist_search(query, limit.value_or(10),
+                                          offset.value_or(0));
+        });
+    if (!result.ok()) return result.error();
+    auto parsed = parse_kb_json<PlaylistSearchResponse>(result.value());
+    if (!parsed.ok()) return parsed.error();
+    return std::move(parsed.value().playlists);
 }
 
-// --- Browse endpoints
+// --- Browse ---------------------------------------------------------------
 
-Result<Album> QobuzApiService::get_album(const std::string &album_id,
-                                         const std::optional<std::string> &extra) const {
-    return get_by_id<Album>("/album/get", "album_id", album_id, extra);
+Result<Album> QobuzApiService::get_album(
+    const std::string &album_id,
+    const std::optional<std::string> &extra) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.album_get(album_id, extra.value_or(""));
+        });
+    if (!result.ok()) return result.error();
+    return parse_kb_json<Album>(result.value());
 }
 
-Result<Artist> QobuzApiService::get_artist(int artist_id,
-                                           const std::optional<std::string> &extra) const {
-    return get_by_id<Artist>("/artist/get", "artist_id", artist_id, extra);
+Result<Artist> QobuzApiService::get_artist(
+    int artist_id, const std::optional<std::string> &extra) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            std::vector<kbproto::NameValue> query = {
+                {"artist_id", std::to_string(artist_id)}};
+            if (extra && !extra->empty()) {
+                query.push_back({"extra", *extra});
+            }
+            return client.get_json("artist/get", query, false);
+        });
+    if (!result.ok()) return result.error();
+    return parse_kb_json<Artist>(result.value());
 }
 
 Result<Track> QobuzApiService::get_track(int track_id) const {
-    return get_by_id<Track>("/track/get", "track_id", track_id, std::nullopt);
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.track_get(std::to_string(track_id));
+        });
+    if (!result.ok()) return result.error();
+    return parse_kb_json<Track>(result.value());
 }
 
-Result<Playlist> QobuzApiService::get_playlist(const std::string &playlist_id,
-                                               const std::optional<std::string> &extra) const {
-    return get_by_id<Playlist>("/playlist/get", "playlist_id", playlist_id, extra);
+Result<Playlist> QobuzApiService::get_playlist(
+    const std::string &playlist_id,
+    const std::optional<std::string> &extra) const {
+    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+    try {
+        const std::string extra_value = extra.value_or("");
+        kbproto::Json first =
+            state_->client->playlist_get(playlist_id, -1, -1, extra_value);
+        auto parsed = parse_kb_json<Playlist>(first);
+        if (!parsed.ok()) return parsed.error();
+        Playlist playlist = parsed.take();
+
+        const bool want_tracks =
+            extra_value.find("tracks") != std::string::npos;
+        if (!want_tracks || !playlist.tracks ||
+            !playlist.tracks->items || !playlist.tracks->total) {
+            return playlist;
+        }
+        int total = *playlist.tracks->total;
+        size_t have = playlist.tracks->items->size();
+        int offset = static_cast<int>(have);
+        while (static_cast<int>(have) < total && offset < total) {
+            kbproto::Json page =
+                state_->client->playlist_get(playlist_id, 100, offset, extra_value);
+            auto page_parsed = parse_kb_json<Playlist>(page);
+            if (!page_parsed.ok()) break;
+            const Playlist &p = page_parsed.value();
+            if (!p.tracks || !p.tracks->items || p.tracks->items->empty()) break;
+            for (const auto &track : *p.tracks->items) {
+                playlist.tracks->items->push_back(track);
+                ++have;
+            }
+            offset += static_cast<int>(p.tracks->items->size());
+        }
+        playlist.tracks->total = total;
+        return playlist;
+    } catch (const kbproto::Error &error) {
+        return map_proto_error(error);
+    } catch (const std::exception &error) {
+        return unexpected_response_error(error.what());
+    }
 }
 
-Result<ItemSearchResult<std::shared_ptr<Album>>> QobuzApiService::get_release_list(
-    int artist_id, std::optional<int> limit, std::optional<int> offset) const {
-    api::Params params{{"artist_id", std::to_string(artist_id)}};
-    push_pagination_params(params, limit, offset);
-    return do_signed_get<ItemSearchResult<std::shared_ptr<Album>>>("/artist/getReleasesList",
-                                                                   std::move(params));
+Result<ItemSearchResult<std::shared_ptr<Album>>>
+QobuzApiService::get_release_list(int artist_id, std::optional<int> limit,
+                                  std::optional<int> offset) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.artist_releases(std::to_string(artist_id), "",
+                                          limit.value_or(-1),
+                                          offset.value_or(-1));
+        });
+    if (!result.ok()) return result.error();
+    return parse_kb_json<ItemSearchResult<std::shared_ptr<Album>>>(result.value());
 }
 
-// --- Favorites
+// --- Media ----------------------------------------------------------------
 
-Result<void> QobuzApiService::modify_favorites(const std::vector<int> &item_ids,
-                                               const std::string &item_type,
-                                               const std::string &endpoint) const {
-    auto token = require_auth_token();
-    if (!token.ok()) return token.error();
+Result<MediaFileResult> QobuzApiService::get_media_file(
+    std::int64_t track_id, int format_id, const std::string &intent) const {
+    auto result = call_proto<kbproto::MediaFileResult>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.file_url(std::to_string(track_id), format_id, intent);
+        });
+    if (!result.ok()) return result.error();
+    return convert_media_result(result.value());
+}
 
-    std::string ids;
-    for (size_t i = 0; i < item_ids.size(); ++i) {
-        if (i) ids += ',';
-        ids += std::to_string(item_ids[i]);
+Result<FullMediaFile> QobuzApiService::get_full_media_file(
+    std::int64_t track_id, int format_id, const std::string &intent) const {
+    auto media = get_media_file(track_id, format_id, intent);
+    if (!media.ok()) return media.error();
+    if (const auto *full = std::get_if<FullMediaFile>(&media.value())) {
+        return *full;
+    }
+    return unsupported_media_error(
+        "track " + std::to_string(track_id) +
+        " did not return a full media descriptor (format " +
+        std::to_string(format_id) + ")");
+}
+
+Result<FileUrl> QobuzApiService::get_track_file_url(
+    std::int64_t track_id, int format_id) const {
+    auto media = get_media_file(track_id, format_id, "stream");
+    if (!media.ok()) return media.error();
+    FileUrl out;
+    if (const auto *full = std::get_if<FullMediaFile>(&media.value())) {
+        out.track_id = static_cast<int>(track_id);
+        if (!full->duration.empty()) {
+            try { out.duration = std::stod(full->duration); } catch (...) {}
+        }
+        out.format_id = full->format_id;
+        out.mime_type = full->mime_type;
+        out.sampling_rate = static_cast<double>(full->sampling_rate);
+        out.bit_depth = full->bits_depth;
+        out.file_type = "full";
+        out.url_template = full->url_template;
+        out.segments_count = full->segments_count;
+        out.channels_count = full->channels_count;
+        out.codec = full->codec;
+        out.secret_key_hex = full->secret_key_hex;
+        out.audio_file_id = full->audio_file_id;
+        out.blob = full->tracking_blob;
+        return out;
+    }
+    if (const auto *preview = std::get_if<PreviewMediaResult>(&media.value())) {
+        out.track_id = static_cast<int>(track_id);
+        out.duration = static_cast<double>(preview->duration);
+        out.url = preview->url;
+        out.format_id = preview->format_id;
+        out.mime_type = preview->mime_type;
+        out.file_type = "preview";
+        out.blob = preview->blob;
+        return out;
+    }
+    if (const auto *unknown = std::get_if<UnknownMediaFile>(&media.value())) {
+        return unsupported_media_error("unknown file_type: " + unknown->file_type);
+    }
+    return unexpected_response_error("empty media result");
+}
+
+// --- Lyrics / booklet -----------------------------------------------------
+
+Result<LyricsUrlInfo> QobuzApiService::get_lyrics_url(
+    int track_id, const std::optional<std::string> &language) const {
+    auto result = call_proto<kbproto::LyricsUrlInfo>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.lyrics_url(std::to_string(track_id), language);
+        });
+    if (!result.ok()) return result.error();
+    return convert_lyrics_urls(result.value());
+}
+
+Result<LyricsFetchResult> QobuzApiService::fetch_lyrics(
+    int track_id, const std::optional<std::string> &language,
+    const std::string &country_code, const std::string &language_code) const {
+    std::string country = country_code;
+    std::string lang = language_code;
+    {
+        std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+        if (state_->client->user()) {
+            if (country.empty()) country = state_->client->user()->country_code;
+            if (lang.empty()) lang = state_->client->user()->language_code;
+        }
+    }
+    if (country.empty()) country = "US";
+    if (lang.empty()) lang = "en";
+    auto result = call_proto<kbproto::QobuzClient::LyricsFetchResult>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.fetch_lyrics(std::to_string(track_id), language,
+                                       country, lang);
+        });
+    if (!result.ok()) return result.error();
+    const auto &r = result.value();
+    LyricsFetchResult out;
+    out.urls = convert_lyrics_urls(r.urls);
+    out.response = convert_lyrics_response(r.response);
+    if (r.selected) {
+        SelectedLyrics selected;
+        selected.copyright = r.selected->copyright;
+        selected.translation_available = r.selected->translation_available;
+        selected.document = convert_lyrics_document(r.selected->document);
+        out.selected = std::move(selected);
+    }
+    return out;
+}
+
+Result<BookletDownload> QobuzApiService::download_booklet(
+    const Album &album, const std::optional<std::string> &goody_id,
+    bool prefer_original_url) const {
+    if (!album.goodies || album.goodies->empty()) {
+        return unsupported_media_error("album has no goodies");
+    }
+    const Goody *selected = nullptr;
+    for (const Goody &goody : *album.goodies) {
+        if (goody_id) {
+            if (!goody.id || std::to_string(*goody.id) != *goody_id) continue;
+        }
+        const bool has_url =
+            (goody.url && !goody.url->empty()) ||
+            (goody.original_url && !goody.original_url->empty());
+        if (!has_url) continue;
+        selected = &goody;
+        break;
+    }
+    if (!selected) {
+        if (goody_id) {
+            return invalid_parameter_error(
+                "requested goody was not found or has no URL");
+        }
+        return unsupported_media_error("album has no downloadable goody");
     }
 
-    api::Params params{{"item_ids", ids}, {"item_type", item_type}};
-    auto client = api_client();
-    auto raw = api::signed_post_raw(*client, base_url_, endpoint, std::move(params),
-                                    request_auth(token.value()));
-    if (!raw.ok()) return raw.error();
-    return {};
+    std::vector<std::pair<const char *, std::string>> candidates;
+    auto add = [&](const char *field, const std::optional<std::string> &url) {
+        if (url && !url->empty()) candidates.emplace_back(field, *url);
+    };
+    if (prefer_original_url) {
+        add("original_url", selected->original_url);
+        add("url", selected->url);
+    } else {
+        add("url", selected->url);
+        add("original_url", selected->original_url);
+    }
+
+    std::string failure = "no https URL";
+    for (const auto &[field, url] : candidates) {
+        if (!is_https_url(url)) {
+            failure = "non-https URL";
+            continue;
+        }
+        auto response = state_->safe_cdn_client->request("GET", url, {}, "");
+        if (!response.ok()) {
+            failure = response.error().message;
+            continue;
+        }
+        if (response.value().status < 200 || response.value().status >= 300) {
+            failure = "HTTP " + std::to_string(response.value().status);
+            continue;
+        }
+        const std::string &body = response.value().body;
+        if (body.size() < 5 || body.compare(0, 5, "%PDF-") != 0) {
+            failure = "response is not a PDF";
+            continue;
+        }
+        BookletDownload out;
+        out.goody_id = selected->id ? std::to_string(*selected->id) : "";
+        out.source_field = field;
+        out.pdf.assign(body.begin(), body.end());
+        return out;
+    }
+    return unexpected_response_error("booklet download failed: " + failure);
 }
 
-Result<void> QobuzApiService::add_user_favorites(const std::vector<int> &item_ids,
-                                                 const std::string &item_type) const {
-    return modify_favorites(item_ids, item_type, "/favorite/create");
+Result<BookletDownload> QobuzApiService::download_album_booklet(
+    const std::string &album_id, const std::optional<std::string> &goody_id,
+    bool prefer_original_url) const {
+    auto album = get_album(album_id, std::string("track_ids"));
+    if (!album.ok()) return album.error();
+    return download_booklet(album.value(), goody_id, prefer_original_url);
 }
 
-Result<void> QobuzApiService::delete_user_favorites(const std::vector<int> &item_ids,
-                                                    const std::string &item_type) const {
-    return modify_favorites(item_ids, item_type, "/favorite/delete");
+// --- Favorites ------------------------------------------------------------
+
+Result<void> QobuzApiService::add_user_favorites(
+    const std::vector<int> &item_ids, const std::string &item_type) const {
+    if (item_ids.empty()) {
+        return invalid_parameter_error("favorite item_ids is empty");
+    }
+    auto key = favorite_query_key(item_type);
+    if (!key) return invalid_parameter_error("unsupported favorite item_type: " + item_type);
+    return call_proto_void(state_, [&](kbproto::QobuzClient &client) {
+        kbproto::QobuzClient::FavoriteSelection selection;
+        std::vector<std::string> ids;
+        for (int id : item_ids) ids.push_back(std::to_string(id));
+        if (*key == "album_ids") selection.album_ids = std::move(ids);
+        else if (*key == "track_ids") selection.track_ids = std::move(ids);
+        else if (*key == "artist_ids") selection.artist_ids = std::move(ids);
+        else if (*key == "label_ids") selection.label_ids = std::move(ids);
+        else if (*key == "award_ids") selection.award_ids = std::move(ids);
+        client.favorite_create(selection);
+    });
 }
 
-Result<UserFavorites> QobuzApiService::fetch_user_favorites(api::Params params) const {
-    return do_signed_get<UserFavorites>("/favorite/getUserFavorites", std::move(params));
+Result<void> QobuzApiService::delete_user_favorites(
+    const std::vector<int> &item_ids, const std::string &item_type) const {
+    if (item_ids.empty()) {
+        return invalid_parameter_error("favorite item_ids is empty");
+    }
+    auto key = favorite_query_key(item_type);
+    if (!key) return invalid_parameter_error("unsupported favorite item_type: " + item_type);
+    return call_proto_void(state_, [&](kbproto::QobuzClient &client) {
+        kbproto::QobuzClient::FavoriteSelection selection;
+        std::vector<std::string> ids;
+        for (int id : item_ids) ids.push_back(std::to_string(id));
+        if (*key == "album_ids") selection.album_ids = std::move(ids);
+        else if (*key == "track_ids") selection.track_ids = std::move(ids);
+        else if (*key == "artist_ids") selection.artist_ids = std::move(ids);
+        else if (*key == "label_ids") selection.label_ids = std::move(ids);
+        else if (*key == "award_ids") selection.award_ids = std::move(ids);
+        client.favorite_delete(selection);
+    });
 }
 
-Result<UserFavorites> QobuzApiService::get_user_favorites(const std::string &item_type,
-                                                          std::optional<int> limit,
-                                                          std::optional<int> offset) const {
-    api::Params params{{"type", item_type}};
-    push_pagination_params(params, limit, offset);
-    return fetch_user_favorites(std::move(params));
+Result<UserFavorites> QobuzApiService::get_user_favorites(
+    const std::string &item_type, std::optional<int> limit,
+    std::optional<int> offset) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            return client.favorite_get(item_type, limit.value_or(10),
+                                       offset.value_or(0));
+        });
+    if (!result.ok()) return result.error();
+    return parse_kb_json<UserFavorites>(result.value());
 }
 
 Result<UserFavorites> QobuzApiService::get_user_favorite_ids() const {
-    return fetch_user_favorites({{"type", "ids"}});
-}
-
-// --- Track file URL (tracks.rs)
-
-Result<FileUrl> QobuzApiService::get_track_file_url(std::int64_t track_id,
-                                                    int format_id) const {
-    auto token = require_auth_token();
-    if (!token.ok()) return token.error();
-
-    auto attempt = [&] {
-        auto client = api_client();
-        return api::get_track_file_url_raw(*client, base_url_, request_auth(token.value()),
-                                           track_id, format_id);
-    };
-
-    // getFileUrl is the only endpoint whose signature Qobuz actually
-    // validates, so a rotated app_secret surfaces here first — and nowhere
-    // else. Heal it in place: re-scrape the web player and probe the
-    // candidate secrets with this very request, so the winner is the one that
-    // makes the call the caller wanted succeed.
-    std::uint32_t generation = credentials_generation();
-    auto result = attempt();
-    if (result.ok() || !is_signature_error(result.error())) return result;
-
-    ARC_LOGW("track %lld: app_secret rejected, attempting credential refresh",
-            static_cast<long long>(track_id));
-    auto healed = refresh_credentials(
-        generation, [&](const arc::HttpClient &client, const api::RequestAuth &auth) {
-            return api::get_track_file_url_raw(client, base_url_, auth, track_id, format_id)
-                .ok();
-        });
-    // Report the signature failure, not whatever went wrong while healing.
-    if (!healed.ok()) {
-        ARC_LOGE("credential refresh failed: %s", healed.error().message.c_str());
-        return result;
-    }
-    return attempt();
+    auto result = call_proto<kbproto::Json>(
+        state_, [](kbproto::QobuzClient &client) { return client.favorite_ids(); });
+    if (!result.ok()) return result.error();
+    return parse_kb_json<UserFavorites>(result.value());
 }
 
 } // namespace kb

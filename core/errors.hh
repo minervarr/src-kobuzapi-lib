@@ -26,6 +26,8 @@ enum class ErrorCode {
     InvalidParameter,
     UnexpectedApiResponse,
     Canceled,
+    Crypto,
+    UnsupportedMedia,
 };
 
 struct Error {
@@ -89,6 +91,13 @@ inline Error unexpected_response_error(std::string msg) {
 }
 inline Error canceled_error() {
     return make_error(ErrorCode::Canceled, "Download cancelled");
+}
+inline Error crypto_error(std::string msg) {
+    return make_error(ErrorCode::Crypto, "Crypto error: " + std::move(msg));
+}
+inline Error unsupported_media_error(std::string msg) {
+    return make_error(ErrorCode::UnsupportedMedia,
+                      "Unsupported media: " + std::move(msg));
 }
 
 // Maps an engine transport/file error into the domain error space.

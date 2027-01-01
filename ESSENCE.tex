@@ -1,45 +1,138 @@
 \documentclass[11pt,a4paper]{article}
-\usepackage[T1]{fontenc}\usepackage{lmodern}\usepackage[margin=2.2cm]{geometry}\usepackage{enumitem}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{enumitem}
+\usepackage{hyperref}
 \newcommand{\code}[1]{\texttt{#1}}
-\title{src\_QobuzApi --- ESSENCE}\author{QobuzApi}\date{2026-12-26}
-\begin{document}\maketitle
+\title{src\_QobuzApi --- ESSENCE}
+\author{QobuzApi}
+\date{2027-01-01}
+\begin{document}
+\maketitle
+
 \section*{What the essential code is}
-A portable C++17 Qobuz API client (port of the Rust library \code{kobuzapi}), identical on Linux, Windows and Android: one static library target \code{kobuzapi\_core} (namespace \code{kb}). The repository root \emph{is} the library (no \code{core/} wrapper): \code{CMakeLists.txt} plus
+A portable C++17 Qobuz client library (namespace \code{kb}, CMake target
+\code{kobuzapi\_core}) implementing the protocol generation of the official
+Qobuz Android application 10.4.0.0 (versionCode 26122209). It is identical on
+Linux, Windows and Android and keeps the historical \code{kb::QobuzApiService}
+surface for existing consumers such as Streamer while replacing the old
+protocol internals.
+
+The repository root \emph{is} the library (no \code{core/} wrapper):
+\code{CMakeLists.txt}, \code{LICENSE}, this file, and:
 \begin{itemize}[nosep]
-\item \code{core/}: errors, \code{Result<T>}, models, JSON helpers, request signing (MD5), credentials (\code{.env}, web-player scraping).
-\item \code{api/}: signed requests, 429 backoff / requests-per-minute throttle, \code{QobuzApiService}.
-\item \code{metadata/}: extractor, performers parsing, tag embedder over \code{arc\_tag} (FLAC Vorbis comment + PICTURE, MP3 ID3v2.4).
-\item \code{download/}: track/album/playlist/artist download orchestration (Range resume, retry, cancellation, bounded worker threads).
+  \item \code{core/}: errors and \code{Result<T>}, typed models, JSON model
+        conversion, official application constants and \code{.env}
+        persistence, current request signing; \code{core/proto/} is the
+        internal portable protocol module ported from the QobuzAndroid core
+        (OAuth/session client, JSON DOM, signing, MD5/SHA-256/HMAC/HKDF/AES,
+        Base64URL, DASH stream/key decryption and typed modern models).
+  \item \code{api/}: bounded libcurl transport (\code{curl\_http}), adapter
+        to the internal protocol transport, low-level signed request helpers
+        kept for compatibility, and \code{QobuzApiService}.
+  \item \code{metadata/}: metadata extractor, performers parsing, tag
+        embedder dispatcher, native MP4/M4A \code{moov/udta/meta/ilst} tag
+        writer; FLAC Vorbis comments and MP3 ID3v2.4 still use \code{arc\_tag}.
+  \item \code{download/}: modern \code{file/url} DASH track downloader
+        (segment fetch, AES-CTR decryption, init validation, atomic assembly
+        as fragmented MP4/M4A), preview direct download with Range resume and
+        HTTP 416 completion handling, bounded album/playlist/artist
+        orchestration, cancellation, retries and optional metadata embedding.
 \end{itemize}
 
 \section*{What is deliberately NOT inside, and why}
 \begin{itemize}[nosep]
-\item JNI, Java, Gradle, manifest, CA bundle asset: platform glue of a library is documentation. Recipe in \code{doc\_QobuzApi/ANDROID\_JNI\_RECIPE.tex}, runnable project in \code{test\_QobuzApi/android\_example/}. The library has no JNI so it compiles without a platform SDK.
-\item Build scripts (\code{build.sh}, \code{build.bat}): per platform, now in \code{test\_QobuzApi/scripts/}.
-\item Tests: \code{test\_QobuzApi} (7 ctest tests). Manual, structure and usage: \code{doc\_QobuzApi}.
-\item No platform repository exists or is planned: the library has no interface of its own.
+  \item JNI, Java/Kotlin, Gradle, Android manifest, CA bundle asset and
+        MediaStore glue: platform glue of a library is documentation. The
+        complete recipe is in \code{doc\_QobuzApi/manual.tex}; the runnable
+        developer copy is \code{test\_QobuzApi/android\_example/}.
+  \item Build/run scripts: per platform, in \code{test\_QobuzApi/scripts/}.
+  \item Tests, live validation tools, benchmarks and examples:
+        \code{test\_QobuzApi} (11 offline CTest tests plus the
+        \code{qobuzapi\_live\_validate} developer tool).
+  \item Web-player bundle scraping: removed. The current application uses the
+        fixed official application and OAuth secrets recovered from the
+        shipped app; stale configured credentials are healed to the official
+        pair on a signature rejection.
+  \item Telemetry/analytics endpoints, catalogue browser UI, playback engine,
+        local database/download manager, DSP/audio output: platform or
+        application work.
+  \item No platform application repository exists or is planned: the library
+        has no interface of its own.
 \end{itemize}
 
 \section*{What each platform must provide}
 \begin{itemize}[nosep]
-\item Linux/Windows: a \code{CURL::libcurl} (the engine falls back to \code{find\_package(CURL)} on desktop) and nothing else for tagging (\code{arc\_tag} has no third-party dependency).
-\item Android: the JNI/Java layer from the recipe, a PEM CA bundle extracted to app-private storage and its path passed to \code{create}. curl and mbedTLS are cross-compiled by the engine.
+  \item A \code{CURL::libcurl} CMake target before \code{add\_subdirectory()}.
+        On desktop this is the system libcurl (or a vendored curl); on Android
+        include \code{ArcAndroidCurl.cmake} from the ArchiveEngine recipe
+        before adding this repository (it cross-compiles static curl and
+        mbedTLS for the selected ABI).
+  \item Android additionally supplies a PEM CA bundle path through
+        \code{QobuzApiService::Config::ca\_bundle\_path} (extract
+        \code{cacert.pem} to app-private storage) and the JNI/Java layer from
+        the recipe.
+  \item A platform thread runtime (C++17 \code{std::thread}/\code{std::mutex}
+        are used by the downloader and service state).
 \end{itemize}
 
 \section*{Libraries}
-Bundled: \code{third\_party/src\_ArchiveEngine} (submodule of \code{src\_ArchiveEngine}, folder named exactly like its repository; only \code{util}, \code{net}, \code{tag} and \code{json} are built, \code{ARC\_BUILD\_ARCHIVE} is forced OFF; \code{fs} is built too because it is ON by default and costs nothing).  JSON is \code{arc\_json} from that submodule; nlohmann/json is no longer vendored. Downloaded at build time on Android only: mbedTLS 3.6.2, curl 8.11.1.
+Bundled: \code{third\_party/src\_ArchiveEngine} (submodule of
+\code{src\_ArchiveEngine}, folder named exactly like its repository; only
+\code{util}, \code{net}, \code{tag} and \code{json} are needed; archive is
+forced OFF). \code{core/proto} is first-party source ported from the
+QobuzAndroid project, not a third-party dependency: it uses only the C++17
+standard library. No TagLib, no nlohmann/json. libcurl is provided by the
+platform as \code{CURL::libcurl}; on Android the recipe cross-compiles curl
+with mbedTLS at build time.
 
 \section*{How another application embeds it}
-Add this repository as a submodule named \code{src\_QobuzApi}, run \code{git submodule update --init} inside it, and write \code{add\_subdirectory(<path>/src\_QobuzApi)}; link \code{kobuzapi\_core}. If you already built curl in your project, define \code{CURL::libcurl} before that line. Include \code{<api/service.hh>}, \code{<download/download.hh>}, etc. The old path \code{<submodule>/core} no longer exists.
+Add this repository as a submodule named \code{src\_QobuzApi}, run
+\code{git submodule update --init} inside it, define \code{CURL::libcurl}
+(desktop: \code{find\_package(CURL)} or a vendored curl; Android: include
+\code{ArcAndroidCurl.cmake}), then
+\code{add\_subdirectory(<path>/src\_QobuzApi)} and link
+\code{kobuzapi\_core}. Include \code{<api/service.hh>},
+\code{<download/download.hh>}, \code{<metadata/config.hh>} and
+\code{<core/models.hh>}. The old public surface remains source-compatible:
+\code{with\_credentials} / \code{create}, \code{login},
+\code{login\_with\_token}, typed search/browse, favorites and download
+functions. New code can additionally use \code{refresh\_tokens},
+\code{tokens}, \code{set\_tokens}, \code{get\_media\_file},
+\code{get\_lyrics\_url}, \code{fetch\_lyrics}, \code{download\_booklet},
+\code{get\_user}, \code{get\_artist\_page}.
 
 \section*{Decisions}
 \begin{itemize}[nosep]
-\item 2026-12-26: \code{core/} flattened to the root; the inner folder \code{core/core} became \code{core/} (so includes such as \code{"core/errors.hh"} are unchanged). Undo: move the folders back into \code{core/}.
-\item 2026-12-26: \code{platform/android} submodule removed (dependency goes upward only; glue is documentation). The GitHub repo \code{src\_android\_KobuzapiLib} was archived on 2026-12-27.
-\item 2026-12-26: submodule \code{engine/archive\_engine} renamed to \code{third\_party/src\_ArchiveEngine} (folder named like its repo; \code{third\_party/} already holds the vendored json, and the one-folder \code{engine/} wrapper disappears). Pointer bumped to the flattened \code{src\_ArchiveEngine} (85bddc1). The \code{.gitmodules} section name was changed to match the path.
-\item 2026-12-26: \code{scripts/} moved to \code{test\_}: build scripts are per platform.
-\item 2026-12-26: root \code{CMakeLists.txt} gained a system-TagLib fallback so the repository configures standalone; it is skipped on Android and whenever the consumer already defines \code{tag}.
-\item 2026-12-27: TagLib dropped. \code{arc\_tag} (in \code{src\_ArchiveEngine}) writes FLAC and MP3 tags itself; the system-TagLib fallback in the root \code{CMakeLists.txt} was removed.
-\item 2026-12-27: nlohmann/json dropped; JSON is \code{arc\_json} (\code{src\_ArchiveEngine/json}).
+  \item 2026-12-26: \code{core/} flattened to the root; \code{platform/android}
+        removed (glue is documentation); submodule path renamed
+        \code{third\_party/src\_ArchiveEngine}; scripts moved to
+        \code{test\_}.
+  \item 2026-12-27: TagLib and nlohmann/json removed; \code{arc\_tag} and
+        \code{arc\_json} from ArchiveEngine are used.
+  \item 2027-01-01: Protocol modernized to Qobuz Android 10.4.0.0: official
+        app id/secret and OAuth secret, signed GET \code{oauth2/login},
+        Bearer/refresh tokens, signed \code{session/start} and
+        \code{file/url}, HKDF session key and AES-CBC media-key decryption,
+        encrypted DASH segments with AES-CTR. Legacy web-player scraping and
+        \code{track/getFileUrl} downloader removed from the service path.
+  \item 2027-01-01: Modern full downloads are assembled as fragmented MP4
+        (\code{.m4a}) and tagged by a native writer
+        (\code{metadata/mp4\_tag.cc}); direct preview downloads still use
+        native MP3/FLAC and \code{arc\_tag}. Full downloads use
+        \code{file/url} with \code{intent=import}; preview-only tracks are
+        rejected by default (configurable with \code{DownloadOptions::allow\_preview}).
+  \item 2027-01-01: Added a bounded libcurl transport
+        (\code{api/curl\_http.cc}) with HTTPS-only requests/redirects, bounded
+        redirects, response size cap and total timeout; the legacy
+        \code{arc::HttpClient} facade remains only for compatibility helper
+        methods.
+  \item 2027-01-01: Tests expanded (modern signing, crypto, streaming/DASH,
+        auth/credentials, MP4 tagging including FLAC/MP3 dispatch); Android
+        example fixed with the ArchiveEngine curl recipe and rebuilt as a
+        release AAR; documentation consolidated into
+        \code{doc\_QobuzApi/manual.tex}.
 \end{itemize}
 \end{document}
