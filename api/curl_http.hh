@@ -7,6 +7,7 @@
 // and CDN helpers; the legacy arc::HttpClient facade remains for source
 // compatibility with existing consumers.
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -38,10 +39,13 @@ public:
 
     // method is GET or POST; url must be https; headers are "Name: value";
     // body is sent verbatim for POST. HTTP error statuses are returned as a
-    // normal response (status/body), transport failures as Error.
+    // normal response (status/body), transport failures as Error. When cancel
+    // is non-null the transfer is aborted as soon as it becomes true and
+    // ErrorCode::Canceled is returned.
     Result<arc::HttpResponse> request(
         const std::string &method, const std::string &url,
-        const std::vector<std::string> &headers, const std::string &body) const;
+        const std::vector<std::string> &headers, const std::string &body,
+        const std::atomic<bool> *cancel = nullptr) const;
 
 private:
     struct Impl;

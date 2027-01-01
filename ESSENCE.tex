@@ -29,17 +29,22 @@ The repository root \emph{is} the library (no \code{core/} wrapper):
         internal portable protocol module ported from the QobuzAndroid core
         (OAuth/session client, JSON DOM, signing, MD5/SHA-256/HMAC/HKDF/AES,
         Base64URL, DASH stream/key decryption and typed modern models).
-  \item \code{api/}: bounded libcurl transport (\code{curl\_http}), adapter
+  \item \code{api/}: bounded libcurl transport (\code{curl\_http}, with
+        HTTPS-only redirects, limits and cancellable transfers), adapter
         to the internal protocol transport, low-level signed request helpers
-        kept for compatibility, and \code{QobuzApiService}.
+        kept for compatibility, and \code{QobuzApiService}. The service
+        accepts the official device headers/User-Agent prefix, exposes the
+        generic raw \code{get\_json} request layer, and accepts string IDs for
+        favorites.
   \item \code{metadata/}: metadata extractor, performers parsing, tag
         embedder dispatcher, native MP4/M4A \code{moov/udta/meta/ilst} tag
         writer; FLAC Vorbis comments and MP3 ID3v2.4 still use \code{arc\_tag}.
   \item \code{download/}: modern \code{file/url} DASH track downloader
         (segment fetch, AES-CTR decryption, init validation, atomic assembly
-        as fragmented MP4/M4A), preview direct download with Range resume and
-        HTTP 416 completion handling, bounded album/playlist/artist
-        orchestration, cancellation, retries and optional metadata embedding.
+        as fragmented MP4/M4A), preview direct download through the bounded
+        transport with Range resume and HTTP 416 completion handling, bounded
+        album/playlist/artist orchestration, prompt cancellation of in-flight
+        requests, retries and optional metadata embedding.
 \end{itemize}
 
 \section*{What is deliberately NOT inside, and why}
@@ -50,7 +55,7 @@ The repository root \emph{is} the library (no \code{core/} wrapper):
         developer copy is \code{test\_QobuzApi/android\_example/}.
   \item Build/run scripts: per platform, in \code{test\_QobuzApi/scripts/}.
   \item Tests, live validation tools, benchmarks and examples:
-        \code{test\_QobuzApi} (11 offline CTest tests plus the
+        \code{test\_QobuzApi} (12 offline CTest tests plus the
         \code{qobuzapi\_live\_validate} developer tool).
   \item Web-player bundle scraping: removed. The current application uses the
         fixed official application and OAuth secrets recovered from the
@@ -70,6 +75,12 @@ The repository root \emph{is} the library (no \code{core/} wrapper):
         include \code{ArcAndroidCurl.cmake} from the ArchiveEngine recipe
         before adding this repository (it cross-compiles static curl and
         mbedTLS for the selected ABI).
+  \item If the application also embeds \code{src\_ArchiveEngine}, remember
+        that ArchiveEngine uses first-inclusion-wins: configure its copy with
+        \code{ARC\_BUILD\_NET=ON}, \code{ARC\_BUILD\_TAG=ON} and
+        \code{ARC\_BUILD\_JSON=ON}, or add \code{src\_QobuzApi} first so its
+        bundled engine provides those targets. The CMake file checks the
+        required targets and fails with a clear message otherwise.
   \item Android additionally supplies a PEM CA bundle path through
         \code{QobuzApiService::Config::ca\_bundle\_path} (extract
         \code{cacert.pem} to app-private storage) and the JNI/Java layer from
@@ -102,7 +113,9 @@ Add this repository as a submodule named \code{src\_QobuzApi}, run
 functions. New code can additionally use \code{refresh\_tokens},
 \code{tokens}, \code{set\_tokens}, \code{get\_media\_file},
 \code{get\_lyrics\_url}, \code{fetch\_lyrics}, \code{download\_booklet},
-\code{get\_user}, \code{get\_artist\_page}.
+\code{get\_user}, \code{get\_artist\_page}, generic raw \code{get\_json}
+and the string-ID favorites overloads. \code{Config} also carries the
+official device platform/model/OS/manufacturer/User-Agent prefix fields.
 
 \section*{Decisions}
 \begin{itemize}[nosep]
@@ -134,5 +147,14 @@ functions. New code can additionally use \code{refresh\_tokens},
         example fixed with the ArchiveEngine curl recipe and rebuilt as a
         release AAR; documentation consolidated into
         \code{doc\_QobuzApi/manual.tex}.
+  \item 2027-01-01: Aligned the facade/downloader with the shipped Android
+        application evidence: \code{session/start} runs inside the token
+        refresh-and-retry path (as \code{aue} does through \code{vte});
+        \code{Config} exposes the device headers/User-Agent prefix;
+        preview downloads use the bounded HTTPS-only transport with cancel,
+        Range resume and HTTP 416 handling; DASH segment cancellation aborts
+        in-flight transfers; \code{get\_json} exposes raw endpoints and
+        favorites accept string IDs. Protocol-client tests were ported from
+        the QobuzAndroid reference suite.
 \end{itemize}
 \end{document}

@@ -6,6 +6,7 @@
 // application generation (OAuth2 tokens + refresh, session/start, strong-auth
 // signing, file/url DASH descriptors and encrypted segments).
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -39,6 +40,16 @@ public:
         std::string env_path;
         // Optional API base URL override (must be https).
         std::string base_url;
+        // Device headers/User-Agent prefix matching the official application.
+        // platform/model default to the literals used by the shipped app;
+        // os_version and manufacturer_id are omitted when empty. When
+        // user_agent_prefix is set the User-Agent becomes
+        // "<prefix> QobuzMobileAndroid/10.4.0.0-b26122209".
+        std::string device_platform = "android";
+        std::string device_model = "Android";
+        std::string device_os_version;
+        std::string device_manufacturer_id;
+        std::string user_agent_prefix;
     };
 
     // Explicit configuration; empty credential fields use the official app
@@ -90,6 +101,16 @@ public:
 
     Result<UserInfo> get_user() const;
     Result<arc::json::Value> get_artist_page(int artist_id) const;
+
+    // Generic raw API GET matching the official core request layer. Use this
+    // for endpoints/fields not covered by typed helpers (for example
+    // "album/get", "track/get", "playlist/get", "label/page", "award/page").
+    // `params` are decoded name/value pairs; strong_auth adds request_ts and
+    // request_sig.
+    Result<arc::json::Value> get_json(
+        const std::string &endpoint,
+        const std::vector<std::pair<std::string, std::string>> &params = {},
+        bool strong_auth = false) const;
 
     // --- Search ------------------------------------------------------------
 
@@ -153,6 +174,13 @@ public:
                                     const std::string &item_type) const;
     Result<void> delete_user_favorites(const std::vector<int> &item_ids,
                                        const std::string &item_type) const;
+    // String-ID overloads for album/label/award ids that are not numeric
+    // (for example alphanumeric Qobuz album ids).
+    Result<void> add_user_favorites(const std::vector<std::string> &item_ids,
+                                    const std::string &item_type) const;
+    Result<void> delete_user_favorites(
+        const std::vector<std::string> &item_ids,
+        const std::string &item_type) const;
     Result<UserFavorites> get_user_favorites(const std::string &item_type,
                                              std::optional<int> limit = {},
                                              std::optional<int> offset = {}) const;
@@ -171,11 +199,16 @@ public:
     // API client used by legacy raw request callers (Streamer extras). The
     // referent lives as long as the service state.
     const arc::HttpClient &http_client() const;
-    // Minimal CDN client (no API headers, device UA, segmented downloads).
+    // Minimal legacy CDN client (no API headers, device UA, segmented
+    // downloads). Kept for compatibility; built-in CDN/download paths use
+    // cdn_get() with the bounded transport.
     const arc::HttpClient &cdn_client() const;
     // Bounded HTTPS GET used by the built-in downloader and CDN helpers
-    // (HTTPS-only redirects, timeout and response-size limits).
-    Result<arc::HttpResponse> cdn_get(const std::string &url) const;
+    // (HTTPS-only redirects, timeout, response-size limit, optional cancel).
+    Result<arc::HttpResponse> cdn_get(
+        const std::string &url,
+        const std::vector<std::string> &headers = {},
+        const std::atomic<bool> *cancel = nullptr) const;
 
     api::RequestAuth request_auth(const std::string &token) const;
 

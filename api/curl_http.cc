@@ -45,6 +45,12 @@ size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdata) {
     return incoming;
 }
 
+int xferinfo_callback(void *userdata, curl_off_t, curl_off_t, curl_off_t,
+                      curl_off_t) {
+    const auto *cancel = static_cast<const std::atomic<bool> *>(userdata);
+    return cancel && cancel->load(std::memory_order_relaxed) ? 1 : 0;
+}
+
 struct HeaderList {
     curl_slist *list = nullptr;
     ~HeaderList() {
@@ -105,8 +111,10 @@ CurlHttpClient &CurlHttpClient::operator=(CurlHttpClient &&) noexcept = default;
 
 Result<arc::HttpResponse> CurlHttpClient::request(
     const std::string &method, const std::string &url,
-    const std::vector<std::string> &headers, const std::string &body) const {
+    const std::vector<std::string> &headers, const std::string &body,
+    const std::atomic<bool> *cancel) const {
     if (!impl_) return initialization_error("HTTP client is not initialized");
+    if (cancel && cancel->load(std::memory_order_relaxed)) return canceled_error();
     if (method != "GET" && method != "POST") {
         return invalid_parameter_error("unsupported HTTP method");
     }
@@ -190,6 +198,13 @@ Result<arc::HttpResponse> CurlHttpClient::request(
     curl_easy_setopt(handle.get(), CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(handle.get(), CURLOPT_WRITEDATA, &capture);
     curl_easy_setopt(handle.get(), CURLOPT_ERRORBUFFER, error_buffer);
+    if (cancel) {
+        curl_easy_setopt(handle.get(), CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(handle.get(), CURLOPT_XFERINFOFUNCTION,
+                         xferinfo_callback);
+        curl_easy_setopt(handle.get(), CURLOPT_XFERINFODATA,
+                         const_cast<std::atomic<bool> *>(cancel));
+    }
 
     if (method == "GET") {
         curl_easy_setopt(handle.get(), CURLOPT_HTTPGET, 1L);
@@ -203,6 +218,9 @@ Result<arc::HttpResponse> CurlHttpClient::request(
 
     const CURLcode code = curl_easy_perform(handle.get());
     if (code != CURLE_OK) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            return canceled_error();
+        }
         if (capture.overflow) {
             Error error = make_error(ErrorCode::Http,
                                      "HTTP response exceeds configured size limit");

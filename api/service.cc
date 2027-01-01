@@ -26,6 +26,11 @@ struct QobuzServiceState {
     std::string app_id;
     std::string app_secret;
     std::string oauth_secret;
+    std::string device_platform;
+    std::string device_model;
+    std::string device_os_version;
+    std::string device_manufacturer_id;
+    std::string user_agent_prefix;
     std::shared_ptr<arc::HttpClient> api_client;
     std::shared_ptr<arc::HttpClient> cdn_client;
     std::shared_ptr<CurlHttpClient> transport_client;
@@ -121,12 +126,24 @@ std::string normalize_base_url(std::string url) {
     return url;
 }
 
+std::string join_user_agent(const std::string &prefix,
+                            const std::string &suffix) {
+    if (prefix.empty()) return suffix;
+    if (suffix.empty()) return prefix;
+    return prefix + " " + suffix;
+}
+
 kbproto::ClientConfig make_client_config(const QobuzServiceState &state) {
     kbproto::ClientConfig cfg = kbproto::ClientConfig::official();
     cfg.base_url = normalize_base_url(state.base_url) + "/";
     cfg.app_id = state.app_id;
     cfg.app_secret = state.app_secret;
     cfg.oauth_secret = state.oauth_secret;
+    if (!state.device_platform.empty()) cfg.device.platform = state.device_platform;
+    if (!state.device_model.empty()) cfg.device.model = state.device_model;
+    cfg.device.os_version = state.device_os_version;
+    cfg.device.manufacturer_id = state.device_manufacturer_id;
+    cfg.device.user_agent_prefix = state.user_agent_prefix;
     return cfg;
 }
 
@@ -377,18 +394,40 @@ Result<QobuzApiService> QobuzApiService::build_service(Config config) {
     state->oauth_secret = config.oauth_secret.empty()
                               ? std::string(kOfficialOAuthSecret)
                               : std::move(config.oauth_secret);
+    state->device_platform = config.device_platform.empty()
+                                 ? std::string("android")
+                                 : std::move(config.device_platform);
+    state->device_model = config.device_model.empty()
+                              ? std::string("Android")
+                              : std::move(config.device_model);
+    state->device_os_version = std::move(config.device_os_version);
+    state->device_manufacturer_id = std::move(config.device_manufacturer_id);
+    state->user_agent_prefix = std::move(config.user_agent_prefix);
 
     if (!is_https_url(state->base_url)) {
         return initialization_error("base_url must be an https URL");
     }
 
-    arc::HttpClient::Options api_opts;
-    api_opts.user_agent = kOfficialUserAgentSuffix;
-    api_opts.default_headers = {
-        "X-Device-Platform: android",
-        "X-Device-Model: Android",
+    const std::string user_agent =
+        join_user_agent(state->user_agent_prefix, kOfficialUserAgentSuffix);
+
+    std::vector<std::string> default_api_headers = {
+        "X-Device-Platform: " + state->device_platform,
+        "X-Device-Model: " + state->device_model,
         "X-App-Version: " + std::string(kOfficialAppVersion),
     };
+    if (!state->device_os_version.empty()) {
+        default_api_headers.push_back("X-Device-Os-Version: " +
+                                      state->device_os_version);
+    }
+    if (!state->device_manufacturer_id.empty()) {
+        default_api_headers.push_back("X-Device-Manufacturer-Id: " +
+                                      state->device_manufacturer_id);
+    }
+
+    arc::HttpClient::Options api_opts;
+    api_opts.user_agent = user_agent;
+    api_opts.default_headers = std::move(default_api_headers);
     api_opts.ca_bundle_path = state->ca_bundle_path;
     api_opts.connect_timeout_ms = 10000;
 
@@ -400,15 +439,15 @@ Result<QobuzApiService> QobuzApiService::build_service(Config config) {
     transport_opts.max_response_bytes = 32ull * 1024 * 1024;
 
     CurlHttpClient::Options safe_cdn_opts;
-    safe_cdn_opts.user_agent = kOfficialUserAgentSuffix;
+    safe_cdn_opts.user_agent = user_agent;
     safe_cdn_opts.ca_bundle_path = state->ca_bundle_path;
     safe_cdn_opts.connect_timeout_ms = 10000;
     safe_cdn_opts.timeout_ms = 300000;
-    safe_cdn_opts.max_redirects = 5;
+    safe_cdn_opts.max_redirects = 6;
     safe_cdn_opts.max_response_bytes = 64ull * 1024 * 1024;
 
     arc::HttpClient::Options cdn_opts;
-    cdn_opts.user_agent = kOfficialUserAgentSuffix;
+    cdn_opts.user_agent = user_agent;
     cdn_opts.ca_bundle_path = state->ca_bundle_path;
     cdn_opts.connect_timeout_ms = 10000;
     cdn_opts.max_segments = 8;
@@ -484,8 +523,10 @@ const arc::HttpClient &QobuzApiService::cdn_client() const {
     return *state_->cdn_client;
 }
 
-Result<arc::HttpResponse> QobuzApiService::cdn_get(const std::string &url) const {
-    return state_->safe_cdn_client->request("GET", url, {}, "");
+Result<arc::HttpResponse> QobuzApiService::cdn_get(
+    const std::string &url, const std::vector<std::string> &headers,
+    const std::atomic<bool> *cancel) const {
+    return state_->safe_cdn_client->request("GET", url, headers, "", cancel);
 }
 
 api::RequestAuth QobuzApiService::request_auth(const std::string &token) const {
@@ -697,6 +738,27 @@ Result<arc::json::Value> QobuzApiService::get_artist_page(int artist_id) const {
     auto result = call_proto<kbproto::Json>(
         state_, [&](kbproto::QobuzClient &client) {
             return client.artist_page(std::to_string(artist_id));
+        });
+    if (!result.ok()) return result.error();
+    try {
+        return arc::json::Value::parse(result.value().dump());
+    } catch (const std::exception &error) {
+        return unexpected_response_error(error.what());
+    }
+}
+
+Result<arc::json::Value> QobuzApiService::get_json(
+    const std::string &endpoint,
+    const std::vector<std::pair<std::string, std::string>> &params,
+    bool strong_auth) const {
+    auto result = call_proto<kbproto::Json>(
+        state_, [&](kbproto::QobuzClient &client) {
+            std::vector<kbproto::NameValue> query;
+            query.reserve(params.size());
+            for (const auto &[name, value] : params) {
+                query.push_back({name, value});
+            }
+            return client.get_json(endpoint, query, strong_auth);
         });
     if (!result.ok()) return result.error();
     try {
@@ -1063,6 +1125,23 @@ Result<BookletDownload> QobuzApiService::download_album_booklet(
 
 Result<void> QobuzApiService::add_user_favorites(
     const std::vector<int> &item_ids, const std::string &item_type) const {
+    std::vector<std::string> ids;
+    ids.reserve(item_ids.size());
+    for (int id : item_ids) ids.push_back(std::to_string(id));
+    return add_user_favorites(ids, item_type);
+}
+
+Result<void> QobuzApiService::delete_user_favorites(
+    const std::vector<int> &item_ids, const std::string &item_type) const {
+    std::vector<std::string> ids;
+    ids.reserve(item_ids.size());
+    for (int id : item_ids) ids.push_back(std::to_string(id));
+    return delete_user_favorites(ids, item_type);
+}
+
+Result<void> QobuzApiService::add_user_favorites(
+    const std::vector<std::string> &item_ids,
+    const std::string &item_type) const {
     if (item_ids.empty()) {
         return invalid_parameter_error("favorite item_ids is empty");
     }
@@ -1070,19 +1149,18 @@ Result<void> QobuzApiService::add_user_favorites(
     if (!key) return invalid_parameter_error("unsupported favorite item_type: " + item_type);
     return call_proto_void(state_, [&](kbproto::QobuzClient &client) {
         kbproto::QobuzClient::FavoriteSelection selection;
-        std::vector<std::string> ids;
-        for (int id : item_ids) ids.push_back(std::to_string(id));
-        if (*key == "album_ids") selection.album_ids = std::move(ids);
-        else if (*key == "track_ids") selection.track_ids = std::move(ids);
-        else if (*key == "artist_ids") selection.artist_ids = std::move(ids);
-        else if (*key == "label_ids") selection.label_ids = std::move(ids);
-        else if (*key == "award_ids") selection.award_ids = std::move(ids);
+        if (*key == "album_ids") selection.album_ids = item_ids;
+        else if (*key == "track_ids") selection.track_ids = item_ids;
+        else if (*key == "artist_ids") selection.artist_ids = item_ids;
+        else if (*key == "label_ids") selection.label_ids = item_ids;
+        else if (*key == "award_ids") selection.award_ids = item_ids;
         client.favorite_create(selection);
     });
 }
 
 Result<void> QobuzApiService::delete_user_favorites(
-    const std::vector<int> &item_ids, const std::string &item_type) const {
+    const std::vector<std::string> &item_ids,
+    const std::string &item_type) const {
     if (item_ids.empty()) {
         return invalid_parameter_error("favorite item_ids is empty");
     }
@@ -1090,13 +1168,11 @@ Result<void> QobuzApiService::delete_user_favorites(
     if (!key) return invalid_parameter_error("unsupported favorite item_type: " + item_type);
     return call_proto_void(state_, [&](kbproto::QobuzClient &client) {
         kbproto::QobuzClient::FavoriteSelection selection;
-        std::vector<std::string> ids;
-        for (int id : item_ids) ids.push_back(std::to_string(id));
-        if (*key == "album_ids") selection.album_ids = std::move(ids);
-        else if (*key == "track_ids") selection.track_ids = std::move(ids);
-        else if (*key == "artist_ids") selection.artist_ids = std::move(ids);
-        else if (*key == "label_ids") selection.label_ids = std::move(ids);
-        else if (*key == "award_ids") selection.award_ids = std::move(ids);
+        if (*key == "album_ids") selection.album_ids = item_ids;
+        else if (*key == "track_ids") selection.track_ids = item_ids;
+        else if (*key == "artist_ids") selection.artist_ids = item_ids;
+        else if (*key == "label_ids") selection.label_ids = item_ids;
+        else if (*key == "award_ids") selection.award_ids = item_ids;
         client.favorite_delete(selection);
     });
 }

@@ -1115,9 +1115,11 @@ SessionInfo QobuzClient::start_session() {
   RequestOptions options;
   options.strong_auth = true;
   options.include_bearer = true;
-  const HttpRequest request =
-      build_request("POST", "session/start", {}, form, options);
-  const HttpResponse response = send(request);
+  // The shipped app invokes session/start through its token manager
+  // (defpackage.aue calls vte.a), so an expired access token triggers one
+  // refresh and retry here too.
+  const HttpResponse response =
+      execute_with_token_refresh("POST", "session/start", {}, form, options);
   if (!is_success(response.status)) {
     throw_api_error(response, "session/start");
   }

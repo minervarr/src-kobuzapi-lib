@@ -21,14 +21,30 @@ endif()
 # Reusable native engine (HTTP, tagging, hashing, JSON) from the
 # src_ArchiveEngine submodule. On desktop CURL::libcurl is found by arc_net;
 # on Android the application includes ArcAndroidCurl.cmake before this file.
-set(ARC_BUILD_ARCHIVE OFF CACHE BOOL "" FORCE)
-set(ARC_BUILD_NET ON CACHE BOOL "" FORCE)
-set(ARC_BUILD_TAG ON CACHE BOOL "" FORCE)
-set(ARC_BUILD_JSON ON CACHE BOOL "" FORCE)
-add_subdirectory(
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/src_ArchiveEngine
-    ${CMAKE_CURRENT_BINARY_DIR}/archive_engine
-)
+# ArchiveEngine uses "first inclusion wins": if the application already
+# configured its own copy with the needed modules, reuse its targets; if it
+# configured a copy without them, fail with a clear message below instead of
+# silently missing arc_net/arc_tag/arc_json.
+if(NOT TARGET arc_util OR NOT TARGET arc_net OR NOT TARGET arc_tag OR
+   NOT TARGET arc_json)
+    set(ARC_BUILD_ARCHIVE OFF CACHE BOOL "" FORCE)
+    set(ARC_BUILD_NET ON CACHE BOOL "" FORCE)
+    set(ARC_BUILD_TAG ON CACHE BOOL "" FORCE)
+    set(ARC_BUILD_JSON ON CACHE BOOL "" FORCE)
+    add_subdirectory(
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/src_ArchiveEngine
+        ${CMAKE_CURRENT_BINARY_DIR}/archive_engine
+    )
+endif()
+foreach(_arc_required arc_util arc_net arc_tag arc_json)
+    if(NOT TARGET ${_arc_required})
+        message(FATAL_ERROR
+            "src_QobuzApi: required ArchiveEngine target '${_arc_required}' is missing. "
+            "If the application already added src_ArchiveEngine before src_QobuzApi, "
+            "configure it with ARC_BUILD_NET=ON, ARC_BUILD_TAG=ON and ARC_BUILD_JSON=ON "
+            "(ArchiveEngine uses first inclusion wins), or add src_QobuzApi first.")
+    endif()
+endforeach()
 
 # Portable Qobuz protocol core (modern OAuth/session/signing, file/url DASH
 # descriptors, segment crypto, typed catalog/lyrics models). Kept internal to

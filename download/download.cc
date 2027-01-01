@@ -161,7 +161,7 @@ Result<std::string> fetch_init_segment(const QobuzApiService &service,
     for (uint32_t attempt = 0; attempt <= MAX_DOWNLOAD_RETRIES; ++attempt) {
         auto cancel = check_cancel(options.cancel);
         if (!cancel.ok()) return cancel.error();
-        auto response = service.cdn_get(url);
+        auto response = service.cdn_get(url, {}, options.cancel);
         if (!response.ok()) {
             Error error = response.error();
             if (is_retryable_network_error(error) && attempt < MAX_DOWNLOAD_RETRIES) {
@@ -225,7 +225,7 @@ Result<std::string> fetch_decrypted_segment(const QobuzApiService &service,
     for (uint32_t attempt = 0; attempt <= MAX_DOWNLOAD_RETRIES; ++attempt) {
         auto cancel = check_cancel(options.cancel);
         if (!cancel.ok()) return cancel.error();
-        auto response = service.cdn_get(url);
+        auto response = service.cdn_get(url, {}, options.cancel);
         if (!response.ok()) {
             Error error = response.error();
             if (is_retryable_network_error(error) && attempt < MAX_DOWNLOAD_RETRIES) {
@@ -418,33 +418,54 @@ Result<void> download_direct_preview(const QobuzApiService &service,
     uint64_t offset = 0;
     if (auto partial = detect_partial_file(part_path)) offset = *partial;
 
-    arc::ProgressFn arc_progress;
-    if (options.progress) {
-        arc_progress = [&](uint64_t downloaded, uint64_t total) {
-            progress.update(downloaded, total);
-        };
+    std::vector<std::string> headers;
+    if (offset > 0) {
+        headers.push_back("Range: bytes=" + std::to_string(offset) + "-");
+    }
+    auto response = service.cdn_get(url, headers, options.cancel);
+    if (!response.ok()) return response.error();
+
+    const long status = response.value().status;
+    if (offset > 0 && status == 416 && fs::exists(fs::u8path(part_path))) {
+        std::error_code ec;
+        fs::rename(fs::u8path(part_path), fs::u8path(path), ec);
+        if (ec) return io_error("cannot rename completed preview " + part_path);
+        if (auto size = detect_partial_file(path)) progress.finish(*size);
+        return {};
+    }
+    if (status < 200 || status >= 300) {
+        return make_error(ErrorCode::Http,
+                          "HTTP error " + std::to_string(status) +
+                              " downloading preview for track " +
+                              std::to_string(track_id),
+                          static_cast<int>(status));
     }
 
-    auto outcome = service.cdn_client().download_to_file(
-        url, part_path, offset, arc_progress, options.cancel);
-    if (!outcome.ok()) {
-        const arc::Error &engine_error = outcome.error();
-        if (offset > 0 && engine_error.kind == arc::ErrorKind::Http &&
-            engine_error.code == 416 && fs::exists(fs::u8path(part_path))) {
-            std::error_code ec;
-            fs::rename(fs::u8path(part_path), fs::u8path(path), ec);
-            if (ec) {
-                return io_error("cannot rename completed preview " + part_path);
-            }
-            if (auto size = detect_partial_file(path)) progress.finish(*size);
-            return {};
-        }
-        return from_engine(engine_error);
+    const std::string &body = response.value().body;
+    if (body.empty()) {
+        return download_error("empty preview for track " +
+                              std::to_string(track_id));
     }
-
-    if (offset > 0 && !outcome.value().resumed) {
+    const bool resumed = offset > 0 && status == 206;
+    if (offset > 0 && !resumed) {
         ARC_LOGW("track %d: server ignored Range request for preview", track_id);
     }
+
+    std::ofstream out(fs::u8path(part_path),
+                      std::ios::binary |
+                          (resumed ? std::ios::app : std::ios::trunc));
+    if (!out) return io_error("cannot create " + part_path);
+    if (!body.empty()) {
+        out.write(body.data(), static_cast<std::streamsize>(body.size()));
+    }
+    out.flush();
+    if (!out) {
+        out.close();
+        std::error_code ignore;
+        fs::remove(fs::u8path(part_path), ignore);
+        return io_error("failed writing " + part_path);
+    }
+    out.close();
 
     std::error_code ec;
     fs::rename(fs::u8path(part_path), fs::u8path(path), ec);
