@@ -9,7 +9,7 @@
 
 #include <curl/curl.h>
 
-#include "../core/signing.hh"
+#include "kbproto/signing.hpp"
 
 namespace kb {
 
@@ -109,7 +109,7 @@ CurlHttpClient::~CurlHttpClient() = default;
 CurlHttpClient::CurlHttpClient(CurlHttpClient &&) noexcept = default;
 CurlHttpClient &CurlHttpClient::operator=(CurlHttpClient &&) noexcept = default;
 
-Result<arc::HttpResponse> CurlHttpClient::request(
+Result<HttpResponse> CurlHttpClient::request(
     const std::string &method, const std::string &url,
     const std::vector<std::string> &headers, const std::string &body,
     const std::atomic<bool> *cancel) const {
@@ -118,7 +118,7 @@ Result<arc::HttpResponse> CurlHttpClient::request(
     if (method != "GET" && method != "POST") {
         return invalid_parameter_error("unsupported HTTP method");
     }
-    if (!is_https_url(url)) {
+    if (!kbproto::is_https_url(url)) {
         return invalid_parameter_error("HTTP URL must use https");
     }
     if (method == "GET" && !body.empty()) {
@@ -228,24 +228,24 @@ Result<arc::HttpResponse> CurlHttpClient::request(
         }
         const std::string detail =
             error_buffer[0] != '\0' ? error_buffer : curl_easy_strerror(code);
-        arc::Error engine;
-        engine.kind = code == CURLE_OPERATION_TIMEDOUT || code == CURLE_COULDNT_CONNECT ||
-                              code == CURLE_COULDNT_RESOLVE_HOST ||
-                              code == CURLE_COULDNT_RESOLVE_PROXY ||
-                              code == CURLE_SEND_ERROR || code == CURLE_RECV_ERROR ||
-                              code == CURLE_PARTIAL_FILE || code == CURLE_GOT_NOTHING ||
-                              code == CURLE_SSL_CONNECT_ERROR
-                          ? arc::ErrorKind::Network
-                          : arc::ErrorKind::Other;
-        engine.code = static_cast<int>(code);
-        engine.message = "HTTP transport failed: " + detail;
-        return from_engine(engine);
+        Error error = make_error(ErrorCode::Http,
+                                 "HTTP request failed: HTTP transport failed: " +
+                                     detail,
+                                 static_cast<int>(code));
+        error.retryable_network =
+            code == CURLE_OPERATION_TIMEDOUT || code == CURLE_COULDNT_CONNECT ||
+            code == CURLE_COULDNT_RESOLVE_HOST ||
+            code == CURLE_COULDNT_RESOLVE_PROXY ||
+            code == CURLE_SEND_ERROR || code == CURLE_RECV_ERROR ||
+            code == CURLE_PARTIAL_FILE || code == CURLE_GOT_NOTHING ||
+            code == CURLE_SSL_CONNECT_ERROR;
+        return error;
     }
 
     char *effective_url = nullptr;
     if (curl_easy_getinfo(handle.get(), CURLINFO_EFFECTIVE_URL, &effective_url) ==
             CURLE_OK &&
-        effective_url && !is_https_url(effective_url)) {
+        effective_url && !kbproto::is_https_url(effective_url)) {
         return make_error(ErrorCode::Http,
                           "HTTP transport redirected to a non-https URL");
     }
@@ -254,7 +254,7 @@ Result<arc::HttpResponse> CurlHttpClient::request(
     if (status <= 0) {
         return make_error(ErrorCode::Http, "HTTP transport received no response status");
     }
-    arc::HttpResponse response;
+    HttpResponse response;
     response.status = status;
     response.body = std::move(capture.body);
     return response;

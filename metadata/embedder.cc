@@ -164,7 +164,7 @@ std::optional<unsigned> parse_year(const std::string &date) {
     return static_cast<unsigned>(std::stoul(head));
 }
 
-// Civil-from-days conversion, identical to the Rust port.
+// Civil-from-days date conversion for Unix timestamps.
 std::pair<std::optional<std::string>, std::optional<unsigned>> timestamp_to_date_and_year(
     int64_t timestamp) {
     int64_t days = timestamp / 86400 - ((timestamp % 86400 < 0) ? 1 : 0);

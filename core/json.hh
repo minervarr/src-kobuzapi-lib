@@ -1,9 +1,8 @@
 #pragma once
 
-// JSON (de)serialization for the models — port of serde derives plus the
-// flexible helpers in src/models/deserialization.rs. Built on arc::json (src_ArchiveEngine/json)
-// ADL: `j.get<kb::Track>()` etc. Parsing failures throw; use kb::parse_json
-// for the Result-returning boundary.
+// JSON model conversion helpers built on arc::json. ADL: `j.get<kb::Track>()`
+// etc. Parsing failures throw; use kb::parse_json for the Result-returning
+// boundary.
 
 #include <memory>
 #include <optional>
@@ -23,7 +22,7 @@ inline bool present(const arc::json::Value &j, const char *key) {
     return v && !v->is_null();
 }
 
-// Missing/null-tolerant field read (serde's Option<T> semantics).
+// Missing/null-tolerant field read.
 template <typename T>
 void get_opt(const arc::json::Value &j, const char *key, T &out) {
     out = T{};
@@ -55,7 +54,6 @@ void from_json(const arc::json::Value &j, Subscription &v);
 void from_json(const arc::json::Value &j, User &v);
 void from_json(const arc::json::Value &j, PlaylistOwner &v);
 void from_json(const arc::json::Value &j, Playlist &v);
-void from_json(const arc::json::Value &j, FileUrl &v);
 void from_json(const arc::json::Value &j, AlbumSearchResponse &v);
 void from_json(const arc::json::Value &j, ArtistSearchResponse &v);
 void from_json(const arc::json::Value &j, TrackSearchResponse &v);
@@ -72,7 +70,7 @@ void from_json(const arc::json::Value &j, ItemSearchResult<T> &v) {
 }
 
 // Parses a response body into T, converting throw-based failures into
-// ApiResponseParse errors (content truncated like the Rust counterpart).
+// ApiResponseParse errors (content truncated for the message).
 template <typename T>
 Result<T> parse_json(const std::string &body) {
     try {

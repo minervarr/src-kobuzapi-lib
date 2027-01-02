@@ -1,10 +1,8 @@
 #pragma once
 
-// Modern Qobuz service facade. The public API remains source-compatible with
-// the historical kb::QobuzApiService used by Streamer and the Android JNI
-// example, while the protocol implementation follows the current official
-// application generation (OAuth2 tokens + refresh, session/start, strong-auth
-// signing, file/url DASH descriptors and encrypted segments).
+// Qobuz service facade: OAuth2 tokens and refresh, session/start, strong-auth
+// signing, file/url DASH descriptors, encrypted segments, lyrics, booklets
+// and downloads for the current official application protocol.
 
 #include <atomic>
 #include <cstdint>
@@ -15,10 +13,9 @@
 #include <utility>
 #include <vector>
 
-#include "arc/http.hh"
+#include "curl_http.hh"
 #include "../core/errors.hh"
 #include "../core/models.hh"
-#include "requests.hh"
 
 namespace kb {
 
@@ -57,7 +54,6 @@ public:
     static Result<QobuzApiService> with_credentials(Config config);
 
     // Uses explicit credentials, else .env_path, else the official values.
-    // No web-player scraping is performed.
     static Result<QobuzApiService> create(Config config);
 
     // --- Authentication ----------------------------------------------------
@@ -78,12 +74,8 @@ public:
         const std::function<std::optional<std::string>(const char *)> &get_env);
 
     // Replaces the configured credentials with the official current values
-    // (and persists them through env_path/listener). The probe parameters are
-    // accepted for source compatibility; no network probe is required because
-    // the official constants are protocol configuration.
+    // and persists them through env_path/listener.
     Result<void> refresh_app_credentials();
-    Result<void> refresh_app_credentials(std::int64_t probe_track_id,
-                                         int probe_format_id);
 
     // Invoked after a successful credential refresh/adoption so the host can
     // persist the new (app_id, app_secret) pair. May fire from any thread.
@@ -102,7 +94,7 @@ public:
     Result<UserInfo> get_user() const;
     Result<arc::json::Value> get_artist_page(int artist_id) const;
 
-    // Generic raw API GET matching the official core request layer. Use this
+    // Generic raw API GET matching the protocol core request layer. Use this
     // for endpoints/fields not covered by typed helpers (for example
     // "album/get", "track/get", "playlist/get", "label/page", "award/page").
     // `params` are decoded name/value pairs; strong_auth adds request_ts and
@@ -143,9 +135,8 @@ public:
         int artist_id, std::optional<int> limit = {},
         std::optional<int> offset = {}) const;
 
-    // --- Media (modern file/url DASH descriptors) --------------------------
+    // --- Media (file/url DASH descriptors) ---------------------------------
 
-    Result<FileUrl> get_track_file_url(std::int64_t track_id, int format_id) const;
     Result<MediaFileResult> get_media_file(std::int64_t track_id, int format_id,
                                            const std::string &intent = "stream") const;
     Result<FullMediaFile> get_full_media_file(std::int64_t track_id, int format_id,
@@ -174,8 +165,8 @@ public:
                                     const std::string &item_type) const;
     Result<void> delete_user_favorites(const std::vector<int> &item_ids,
                                        const std::string &item_type) const;
-    // String-ID overloads for album/label/award ids that are not numeric
-    // (for example alphanumeric Qobuz album ids).
+    // String-ID overloads for album/label/award ids (including alphanumeric
+    // Qobuz album ids).
     Result<void> add_user_favorites(const std::vector<std::string> &item_ids,
                                     const std::string &item_type) const;
     Result<void> delete_user_favorites(
@@ -193,24 +184,14 @@ public:
     std::string app_secret() const;
     std::string oauth_secret() const;
     Result<std::string> require_auth_token() const;
-    void set_auth_token(std::string token);
     bool is_authenticated() const;
 
-    // API client used by legacy raw request callers (Streamer extras). The
-    // referent lives as long as the service state.
-    const arc::HttpClient &http_client() const;
-    // Minimal legacy CDN client (no API headers, device UA, segmented
-    // downloads). Kept for compatibility; built-in CDN/download paths use
-    // cdn_get() with the bounded transport.
-    const arc::HttpClient &cdn_client() const;
-    // Bounded HTTPS GET used by the built-in downloader and CDN helpers
-    // (HTTPS-only redirects, timeout, response-size limit, optional cancel).
-    Result<arc::HttpResponse> cdn_get(
+    // Bounded HTTPS GET used by the downloader and CDN helpers (HTTPS-only
+    // redirects, timeout, response-size limit, optional cancel).
+    Result<HttpResponse> cdn_get(
         const std::string &url,
         const std::vector<std::string> &headers = {},
         const std::atomic<bool> *cancel = nullptr) const;
-
-    api::RequestAuth request_auth(const std::string &token) const;
 
 private:
     QobuzApiService() = default;

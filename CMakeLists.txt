@@ -5,10 +5,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# The bounded libcurl transport in api/curl_http.cc links CURL::libcurl
-# directly. On desktop find the system curl when the consumer has not already
-# provided the target; on Android the application includes ArcAndroidCurl.cmake
-# before this file (see doc_QobuzApi/manual.tex and test_QobuzApi/android_example).
+# The bounded libcurl transport in api/curl_http.cc links CURL::libcurl.
+# On desktop find the system curl when the consumer has not already provided
+# the target; on Android the application includes ArcAndroidCurl.cmake before
+# this file (see doc_QobuzApi/manual.tex and test_QobuzApi/android_example).
 if(NOT TARGET CURL::libcurl AND NOT ANDROID)
     find_package(CURL REQUIRED)
 endif()
@@ -18,17 +18,14 @@ if(NOT TARGET CURL::libcurl)
         "(desktop: find_package(CURL) or vendored curl; Android: include ArcAndroidCurl.cmake).")
 endif()
 
-# Reusable native engine (HTTP, tagging, hashing, JSON) from the
-# src_ArchiveEngine submodule. On desktop CURL::libcurl is found by arc_net;
-# on Android the application includes ArcAndroidCurl.cmake before this file.
-# ArchiveEngine uses "first inclusion wins": if the application already
-# configured its own copy with the needed modules, reuse its targets; if it
-# configured a copy without them, fail with a clear message below instead of
-# silently missing arc_net/arc_tag/arc_json.
-if(NOT TARGET arc_util OR NOT TARGET arc_net OR NOT TARGET arc_tag OR
-   NOT TARGET arc_json)
+# Reusable native engine (hashing/JSON, tagging) from the
+# src_ArchiveEngine submodule. ArchiveEngine uses "first inclusion wins": if
+# the application already configured its own copy with the needed modules,
+# reuse its targets; if it configured a copy without them, fail with a clear
+# message below instead of silently missing arc_tag/arc_json.
+if(NOT TARGET arc_util OR NOT TARGET arc_tag OR NOT TARGET arc_json)
     set(ARC_BUILD_ARCHIVE OFF CACHE BOOL "" FORCE)
-    set(ARC_BUILD_NET ON CACHE BOOL "" FORCE)
+    set(ARC_BUILD_NET OFF CACHE BOOL "" FORCE)
     set(ARC_BUILD_TAG ON CACHE BOOL "" FORCE)
     set(ARC_BUILD_JSON ON CACHE BOOL "" FORCE)
     add_subdirectory(
@@ -36,12 +33,12 @@ if(NOT TARGET arc_util OR NOT TARGET arc_net OR NOT TARGET arc_tag OR
         ${CMAKE_CURRENT_BINARY_DIR}/archive_engine
     )
 endif()
-foreach(_arc_required arc_util arc_net arc_tag arc_json)
+foreach(_arc_required arc_util arc_tag arc_json)
     if(NOT TARGET ${_arc_required})
         message(FATAL_ERROR
             "src_QobuzApi: required ArchiveEngine target '${_arc_required}' is missing. "
             "If the application already added src_ArchiveEngine before src_QobuzApi, "
-            "configure it with ARC_BUILD_NET=ON, ARC_BUILD_TAG=ON and ARC_BUILD_JSON=ON "
+            "configure it with ARC_BUILD_TAG=ON and ARC_BUILD_JSON=ON "
             "(ArchiveEngine uses first inclusion wins), or add src_QobuzApi first.")
     endif()
 endforeach()
@@ -72,7 +69,6 @@ add_library(kobuzapi_core STATIC
     core/models.cc
     api/curl_http.cc
     api/transport.cc
-    api/requests.cc
     api/service.cc
     metadata/extractor.cc
     metadata/performers.cc
@@ -91,5 +87,5 @@ target_include_directories(kobuzapi_core PRIVATE
 )
 target_compile_features(kobuzapi_core PUBLIC cxx_std_17)
 
-target_link_libraries(kobuzapi_core PUBLIC arc_util arc_net arc_tag arc_json)
+target_link_libraries(kobuzapi_core PUBLIC arc_util arc_tag arc_json)
 target_link_libraries(kobuzapi_core PRIVATE CURL::libcurl)

@@ -9,7 +9,6 @@
 #include "arc/log.hh"
 #include "../core/credentials.hh"
 #include "../core/json.hh"
-#include "../core/signing.hh"
 #include "kbproto/client.hpp"
 #include "kbproto/error.hpp"
 #include "kbproto/models.hpp"
@@ -31,8 +30,6 @@ struct QobuzServiceState {
     std::string device_os_version;
     std::string device_manufacturer_id;
     std::string user_agent_prefix;
-    std::shared_ptr<arc::HttpClient> api_client;
-    std::shared_ptr<arc::HttpClient> cdn_client;
     std::shared_ptr<CurlHttpClient> transport_client;
     std::shared_ptr<CurlHttpClient> safe_cdn_client;
     std::unique_ptr<ArcTransport> transport;
@@ -404,32 +401,12 @@ Result<QobuzApiService> QobuzApiService::build_service(Config config) {
     state->device_manufacturer_id = std::move(config.device_manufacturer_id);
     state->user_agent_prefix = std::move(config.user_agent_prefix);
 
-    if (!is_https_url(state->base_url)) {
+    if (!kbproto::is_https_url(state->base_url)) {
         return initialization_error("base_url must be an https URL");
     }
 
     const std::string user_agent =
         join_user_agent(state->user_agent_prefix, kOfficialUserAgentSuffix);
-
-    std::vector<std::string> default_api_headers = {
-        "X-Device-Platform: " + state->device_platform,
-        "X-Device-Model: " + state->device_model,
-        "X-App-Version: " + std::string(kOfficialAppVersion),
-    };
-    if (!state->device_os_version.empty()) {
-        default_api_headers.push_back("X-Device-Os-Version: " +
-                                      state->device_os_version);
-    }
-    if (!state->device_manufacturer_id.empty()) {
-        default_api_headers.push_back("X-Device-Manufacturer-Id: " +
-                                      state->device_manufacturer_id);
-    }
-
-    arc::HttpClient::Options api_opts;
-    api_opts.user_agent = user_agent;
-    api_opts.default_headers = std::move(default_api_headers);
-    api_opts.ca_bundle_path = state->ca_bundle_path;
-    api_opts.connect_timeout_ms = 10000;
 
     CurlHttpClient::Options transport_opts;
     transport_opts.ca_bundle_path = state->ca_bundle_path;
@@ -446,18 +423,10 @@ Result<QobuzApiService> QobuzApiService::build_service(Config config) {
     safe_cdn_opts.max_redirects = 6;
     safe_cdn_opts.max_response_bytes = 64ull * 1024 * 1024;
 
-    arc::HttpClient::Options cdn_opts;
-    cdn_opts.user_agent = user_agent;
-    cdn_opts.ca_bundle_path = state->ca_bundle_path;
-    cdn_opts.connect_timeout_ms = 10000;
-    cdn_opts.max_segments = 8;
-
-    state->api_client = std::make_shared<arc::HttpClient>(std::move(api_opts));
     state->transport_client =
         std::make_shared<CurlHttpClient>(std::move(transport_opts));
     state->safe_cdn_client =
         std::make_shared<CurlHttpClient>(std::move(safe_cdn_opts));
-    state->cdn_client = std::make_shared<arc::HttpClient>(std::move(cdn_opts));
 
     try {
         std::lock_guard<std::recursive_mutex> lock(state->mutex);
@@ -515,23 +484,10 @@ std::string QobuzApiService::oauth_secret() const {
     return state_->oauth_secret;
 }
 
-const arc::HttpClient &QobuzApiService::http_client() const {
-    return *state_->api_client;
-}
-
-const arc::HttpClient &QobuzApiService::cdn_client() const {
-    return *state_->cdn_client;
-}
-
-Result<arc::HttpResponse> QobuzApiService::cdn_get(
+Result<HttpResponse> QobuzApiService::cdn_get(
     const std::string &url, const std::vector<std::string> &headers,
     const std::atomic<bool> *cancel) const {
     return state_->safe_cdn_client->request("GET", url, headers, "", cancel);
-}
-
-api::RequestAuth QobuzApiService::request_auth(const std::string &token) const {
-    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
-    return api::RequestAuth{state_->app_id, state_->app_secret, token};
 }
 
 void QobuzApiService::set_tokens(OAuthTokens tokens) {
@@ -562,14 +518,6 @@ Result<SessionInfo> QobuzApiService::start_session() {
 void QobuzApiService::clear_session() {
     std::lock_guard<std::recursive_mutex> lock(state_->mutex);
     state_->client->clear_session();
-}
-
-void QobuzApiService::set_auth_token(std::string token) {
-    std::lock_guard<std::recursive_mutex> lock(state_->mutex);
-    kbproto::OAuthTokens tokens;
-    tokens.token_type = "Bearer";
-    tokens.access_token = std::move(token);
-    state_->client->set_tokens(std::move(tokens));
 }
 
 Result<std::string> QobuzApiService::require_auth_token() const {
@@ -611,11 +559,6 @@ Result<void> QobuzApiService::refresh_app_credentials() {
         state_->listener(state_->app_id, state_->app_secret);
     }
     return {};
-}
-
-Result<void> QobuzApiService::refresh_app_credentials(std::int64_t,
-                                                      int) {
-    return refresh_app_credentials();
 }
 
 // --- Authentication -------------------------------------------------------
@@ -960,46 +903,6 @@ Result<FullMediaFile> QobuzApiService::get_full_media_file(
         std::to_string(format_id) + ")");
 }
 
-Result<FileUrl> QobuzApiService::get_track_file_url(
-    std::int64_t track_id, int format_id) const {
-    auto media = get_media_file(track_id, format_id, "stream");
-    if (!media.ok()) return media.error();
-    FileUrl out;
-    if (const auto *full = std::get_if<FullMediaFile>(&media.value())) {
-        out.track_id = static_cast<int>(track_id);
-        if (!full->duration.empty()) {
-            try { out.duration = std::stod(full->duration); } catch (...) {}
-        }
-        out.format_id = full->format_id;
-        out.mime_type = full->mime_type;
-        out.sampling_rate = static_cast<double>(full->sampling_rate);
-        out.bit_depth = full->bits_depth;
-        out.file_type = "full";
-        out.url_template = full->url_template;
-        out.segments_count = full->segments_count;
-        out.channels_count = full->channels_count;
-        out.codec = full->codec;
-        out.secret_key_hex = full->secret_key_hex;
-        out.audio_file_id = full->audio_file_id;
-        out.blob = full->tracking_blob;
-        return out;
-    }
-    if (const auto *preview = std::get_if<PreviewMediaResult>(&media.value())) {
-        out.track_id = static_cast<int>(track_id);
-        out.duration = static_cast<double>(preview->duration);
-        out.url = preview->url;
-        out.format_id = preview->format_id;
-        out.mime_type = preview->mime_type;
-        out.file_type = "preview";
-        out.blob = preview->blob;
-        return out;
-    }
-    if (const auto *unknown = std::get_if<UnknownMediaFile>(&media.value())) {
-        return unsupported_media_error("unknown file_type: " + unknown->file_type);
-    }
-    return unexpected_response_error("empty media result");
-}
-
 // --- Lyrics / booklet -----------------------------------------------------
 
 Result<LyricsUrlInfo> QobuzApiService::get_lyrics_url(
@@ -1086,7 +989,7 @@ Result<BookletDownload> QobuzApiService::download_booklet(
 
     std::string failure = "no https URL";
     for (const auto &[field, url] : candidates) {
-        if (!is_https_url(url)) {
+        if (!kbproto::is_https_url(url)) {
             failure = "non-https URL";
             continue;
         }

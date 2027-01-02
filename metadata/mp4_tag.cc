@@ -481,7 +481,7 @@ Result<void> write_mp4_tags(const std::string &path, const arc::TagData &tags) {
                            moov->offset + moov->size, delta);
     }
 
-    const std::string tmp_path = path + ".arc_tag.tmp";
+    const std::string tmp_path = path + ".qobuzapi.tmp";
     {
         std::ofstream out(fs::u8path(tmp_path), std::ios::binary | std::ios::trunc);
         if (!out) return metadata_error("cannot create " + tmp_path);

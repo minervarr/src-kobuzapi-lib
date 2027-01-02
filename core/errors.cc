@@ -1,7 +1,5 @@
 #include "errors.hh"
 
-#include "arc/http.hh"
-
 namespace kb {
 
 Error from_engine(const arc::Error &e) {
@@ -19,7 +17,7 @@ Error from_engine(const arc::Error &e) {
         case arc::ErrorKind::Http:
         default: {
             Error out = make_error(ErrorCode::Http, "HTTP request failed: " + e.message, e.code);
-            out.retryable_network = arc::is_retryable_network_error(e);
+            out.retryable_network = e.kind == arc::ErrorKind::Network;
             return out;
         }
     }

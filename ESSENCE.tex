@@ -16,9 +16,8 @@
 A portable C++17 Qobuz client library (namespace \code{kb}, CMake target
 \code{kobuzapi\_core}) implementing the protocol generation of the official
 Qobuz Android application 10.4.0.0 (versionCode 26122209). It is identical on
-Linux, Windows and Android and keeps the historical \code{kb::QobuzApiService}
-surface for existing consumers such as Streamer while replacing the old
-protocol internals.
+Linux, Windows and Android and exposes \code{kb::QobuzApiService} together
+with the protocol, download and metadata helpers.
 
 The repository root \emph{is} the library (no \code{core/} wrapper):
 \code{CMakeLists.txt}, \code{LICENSE}, this file, and:
@@ -28,18 +27,17 @@ The repository root \emph{is} the library (no \code{core/} wrapper):
         persistence, current request signing; \code{core/proto/} is the
         internal portable protocol module ported from the QobuzAndroid core
         (OAuth/session client, JSON DOM, signing, MD5/SHA-256/HMAC/HKDF/AES,
-        Base64URL, DASH stream/key decryption and typed modern models).
+        Base64URL, DASH stream/key decryption and typed protocol models).
   \item \code{api/}: bounded libcurl transport (\code{curl\_http}, with
         HTTPS-only redirects, limits and cancellable transfers), adapter
-        to the internal protocol transport, low-level signed request helpers
-        kept for compatibility, and \code{QobuzApiService}. The service
-        accepts the official device headers/User-Agent prefix, exposes the
-        generic raw \code{get\_json} request layer, and accepts string IDs for
-        favorites.
+        to the internal protocol transport, and \code{QobuzApiService}. The
+        service accepts the official device headers/User-Agent prefix, exposes
+        the generic raw \code{get\_json} request layer, and accepts string IDs
+        for favorites.
   \item \code{metadata/}: metadata extractor, performers parsing, tag
         embedder dispatcher, native MP4/M4A \code{moov/udta/meta/ilst} tag
         writer; FLAC Vorbis comments and MP3 ID3v2.4 still use \code{arc\_tag}.
-  \item \code{download/}: modern \code{file/url} DASH track downloader
+  \item \code{download/}: \code{file/url} DASH track downloader
         (segment fetch, AES-CTR decryption, init validation, atomic assembly
         as fragmented MP4/M4A), preview direct download through the bounded
         transport with Range resume and HTTP 416 completion handling, bounded
@@ -54,10 +52,10 @@ The repository root \emph{is} the library (no \code{core/} wrapper):
         complete recipe is in \code{doc\_QobuzApi/manual.tex}; the runnable
         developer copy is \code{test\_QobuzApi/android\_example/}.
   \item Build/run scripts: per platform, in \code{test\_QobuzApi/scripts/}.
-  \item Tests, live validation tools, benchmarks and examples:
-        \code{test\_QobuzApi} (12 offline CTest tests plus the
+  \item Tests, live validation tools and examples:
+        \code{test\_QobuzApi} (11 offline CTest tests plus the
         \code{qobuzapi\_live\_validate} developer tool).
-  \item Web-player bundle scraping: removed. The current application uses the
+  \item Dynamic credential extraction: not present. The application uses the
         fixed official application and OAuth secrets recovered from the
         shipped app; stale configured credentials are healed to the official
         pair on a signature rejection.
@@ -77,10 +75,10 @@ The repository root \emph{is} the library (no \code{core/} wrapper):
         mbedTLS for the selected ABI).
   \item If the application also embeds \code{src\_ArchiveEngine}, remember
         that ArchiveEngine uses first-inclusion-wins: configure its copy with
-        \code{ARC\_BUILD\_NET=ON}, \code{ARC\_BUILD\_TAG=ON} and
-        \code{ARC\_BUILD\_JSON=ON}, or add \code{src\_QobuzApi} first so its
-        bundled engine provides those targets. The CMake file checks the
-        required targets and fails with a clear message otherwise.
+        \code{ARC\_BUILD\_TAG=ON} and \code{ARC\_BUILD\_JSON=ON}, or add
+        \code{src\_QobuzApi} first so its bundled engine provides those
+        targets. The CMake file checks the required targets and fails with a
+        clear message otherwise.
   \item Android additionally supplies a PEM CA bundle path through
         \code{QobuzApiService::Config::ca\_bundle\_path} (extract
         \code{cacert.pem} to app-private storage) and the JNI/Java layer from
@@ -92,8 +90,8 @@ The repository root \emph{is} the library (no \code{core/} wrapper):
 \section*{Libraries}
 Bundled: \code{third\_party/src\_ArchiveEngine} (submodule of
 \code{src\_ArchiveEngine}, folder named exactly like its repository; only
-\code{util}, \code{net}, \code{tag} and \code{json} are needed; archive is
-forced OFF). \code{core/proto} is first-party source ported from the
+\code{fs} stays at its default, while archive and net are forced OFF; only
+\code{util}, \code{tag} and \code{json} are needed by QobuzApi). \code{core/proto} is first-party source ported from the
 QobuzAndroid project, not a third-party dependency: it uses only the C++17
 standard library. No TagLib, no nlohmann/json. libcurl is provided by the
 platform as \code{CURL::libcurl}; on Android the recipe cross-compiles curl
@@ -107,15 +105,16 @@ Add this repository as a submodule named \code{src\_QobuzApi}, run
 \code{add\_subdirectory(<path>/src\_QobuzApi)} and link
 \code{kobuzapi\_core}. Include \code{<api/service.hh>},
 \code{<download/download.hh>}, \code{<metadata/config.hh>} and
-\code{<core/models.hh>}. The old public surface remains source-compatible:
+\code{<core/models.hh>}. The public surface provides
 \code{with\_credentials} / \code{create}, \code{login},
-\code{login\_with\_token}, typed search/browse, favorites and download
-functions. New code can additionally use \code{refresh\_tokens},
-\code{tokens}, \code{set\_tokens}, \code{get\_media\_file},
+\code{login\_with\_token}, \code{refresh\_tokens}, \code{tokens},
+\code{set\_tokens}, typed search/browse, typed and string-ID favorites,
+\code{get\_media\_file}, \code{get\_full\_media\_file},
 \code{get\_lyrics\_url}, \code{fetch\_lyrics}, \code{download\_booklet},
-\code{get\_user}, \code{get\_artist\_page}, generic raw \code{get\_json}
-and the string-ID favorites overloads. \code{Config} also carries the
-official device platform/model/OS/manufacturer/User-Agent prefix fields.
+\code{get\_user}, \code{get\_artist\_page}, generic raw \code{get\_json},
+download functions and the bounded \code{cdn\_get} helper. \code{Config}
+carries credentials, CA bundle, base URL and the official device
+platform/model/OS/manufacturer/User-Agent prefix fields.
 
 \section*{Decisions}
 \begin{itemize}[nosep]
@@ -123,30 +122,24 @@ official device platform/model/OS/manufacturer/User-Agent prefix fields.
         removed (glue is documentation); submodule path renamed
         \code{third\_party/src\_ArchiveEngine}; scripts moved to
         \code{test\_}.
-  \item 2026-12-27: TagLib and nlohmann/json removed; \code{arc\_tag} and
-        \code{arc\_json} from ArchiveEngine are used.
-  \item 2027-01-01: Protocol modernized to Qobuz Android 10.4.0.0: official
+  \item 2026-12-27: Tagging and JSON use \code{arc\_tag} and \code{arc\_json}
+        from ArchiveEngine; no external JSON/tag library is bundled.
+  \item 2027-01-01: Protocol follows Qobuz Android 10.4.0.0: official
         app id/secret and OAuth secret, signed GET \code{oauth2/login},
-        Bearer/refresh tokens, signed \code{session/start} and
-        \code{file/url}, HKDF session key and AES-CBC media-key decryption,
-        encrypted DASH segments with AES-CTR. Legacy web-player scraping and
-        \code{track/getFileUrl} downloader removed from the service path.
-  \item 2027-01-01: Modern full downloads are assembled as fragmented MP4
+        Bearer/refresh tokens, signed \code{session/start} and \code{file/url},
+        HKDF session key and AES-CBC media-key decryption, encrypted DASH
+        segments with AES-CTR.
+  \item 2027-01-01: Full downloads are assembled as fragmented MP4
         (\code{.m4a}) and tagged by a native writer
-        (\code{metadata/mp4\_tag.cc}); direct preview downloads still use
-        native MP3/FLAC and \code{arc\_tag}. Full downloads use
-        \code{file/url} with \code{intent=import}; preview-only tracks are
-        rejected by default (configurable with \code{DownloadOptions::allow\_preview}).
-  \item 2027-01-01: Added a bounded libcurl transport
-        (\code{api/curl\_http.cc}) with HTTPS-only requests/redirects, bounded
-        redirects, response size cap and total timeout; the legacy
-        \code{arc::HttpClient} facade remains only for compatibility helper
-        methods.
-  \item 2027-01-01: Tests expanded (modern signing, crypto, streaming/DASH,
-        auth/credentials, MP4 tagging including FLAC/MP3 dispatch); Android
-        example fixed with the ArchiveEngine curl recipe and rebuilt as a
-        release AAR; documentation consolidated into
-        \code{doc\_QobuzApi/manual.tex}.
+        (\code{metadata/mp4\_tag.cc}); direct preview downloads use native
+        MP3/FLAC and \code{arc\_tag}. Full downloads use \code{file/url} with
+        \code{intent=import}; preview-only tracks are rejected by default
+        (configurable with \code{DownloadOptions::allow\_preview}).
+  \item 2027-01-01: All network paths use the bounded libcurl transport
+        (\code{api/curl\_http.cc}) with HTTPS-only requests/redirects, limits,
+        cancellation and preview Range resume.
+  \item 2027-01-01: Tests include the protocol client flows, signing, crypto,
+        streaming/DASH, auth/credentials and MP4 tagging.
   \item 2027-01-01: Aligned the facade/downloader with the shipped Android
         application evidence: \code{session/start} runs inside the token
         refresh-and-retry path (as \code{aue} does through \code{vte});
@@ -156,5 +149,9 @@ official device platform/model/OS/manufacturer/User-Agent prefix fields.
         in-flight transfers; \code{get\_json} exposes raw endpoints and
         favorites accept string IDs. Protocol-client tests were ported from
         the QobuzAndroid reference suite.
+  \item 2027-01-02: Removed the compatibility-only request helpers, duplicate
+        signer, \code{arc\_net}/\code{arc::HttpClient} facade, old media-file
+        model and legacy endpoint parser. The facade, transport, models and
+        documentation describe only the current protocol surface.
 \end{itemize}
 \end{document}

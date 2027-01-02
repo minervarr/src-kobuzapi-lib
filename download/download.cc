@@ -12,10 +12,10 @@
 #include <thread>
 
 #include "arc/log.hh"
-#include "../core/signing.hh"
 #include "../metadata/embedder.hh"
 #include "../metadata/extractor.hh"
 #include "kbproto/bytes.hpp"
+#include "kbproto/signing.hpp"
 #include "kbproto/error.hpp"
 #include "kbproto/streaming.hpp"
 
@@ -154,7 +154,7 @@ Result<std::string> fetch_init_segment(const QobuzApiService &service,
                                        int track_id,
                                        const DownloadOptions &options) {
     const std::string url = full.segment_url(0);
-    if (!is_https_url(url)) {
+    if (!kbproto::is_https_url(url)) {
         return download_error("init segment URL must use https");
     }
     std::optional<Error> last_error;
@@ -218,7 +218,7 @@ Result<std::string> fetch_decrypted_segment(const QobuzApiService &service,
                                             int index, int track_id,
                                             const DownloadOptions &options) {
     const std::string url = full.segment_url(index);
-    if (!is_https_url(url)) {
+    if (!kbproto::is_https_url(url)) {
         return download_error("media segment URL must use https");
     }
     std::optional<Error> last_error;
@@ -411,7 +411,7 @@ Result<void> download_direct_preview(const QobuzApiService &service,
                                      const std::string &path,
                                      const DownloadOptions &options,
                                      ProgressReporter &progress) {
-    if (!is_https_url(url)) {
+    if (!kbproto::is_https_url(url)) {
         return download_error("preview URL must use https");
     }
     const std::string part_path = path + ".part";
@@ -482,7 +482,7 @@ Result<std::string> download_media_once(const QobuzApiService &service,
                                         const std::string &dir,
                                         const DownloadOptions &options,
                                         ProgressReporter &progress) {
-    // Fast path: an existing complete modern full download.
+    // Fast path: an existing complete full download.
     const std::string m4a = track_path(dir, track_id, format_id, "m4a");
     if (auto existing = detect_partial_file(m4a)) {
         (void)existing;
@@ -552,7 +552,7 @@ Result<std::string> download_media_with_retries(
 
 std::optional<std::vector<uint8_t>> fetch_cover_bytes(
     const QobuzApiService &service, const std::string &url) {
-    if (!is_https_url(url)) return std::nullopt;
+    if (!kbproto::is_https_url(url)) return std::nullopt;
     auto response = service.cdn_get(url);
     if (!response.ok() || response.value().status < 200 ||
         response.value().status >= 300) {

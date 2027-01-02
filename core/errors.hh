@@ -1,6 +1,6 @@
 #pragma once
 
-// Port of src/errors.rs (QobuzApiError).
+// Domain error code, Result<T> and constructors.
 
 #include <cassert>
 #include <optional>
@@ -32,13 +32,12 @@ enum class ErrorCode {
 
 struct Error {
     ErrorCode code = ErrorCode::UnexpectedApiResponse;
-    // Pre-formatted, matching the Rust Display strings
-    // (e.g. "Authentication failed: bad token").
+    // Pre-formatted user-facing message (for example
+    // "Authentication failed: bad token").
     std::string message;
-    // Raw API error code for ApiErrorResponse, HTTP status for Http.
+    // Raw API error code for ApiErrorResponse, HTTP/curl code for Http.
     int api_code = 0;
-    // True for transient transport failures (timeouts, resets) — the
-    // is_retryable_network_error classification from download_io.rs.
+    // True for transient transport failures (timeouts, connection errors).
     bool retryable_network = false;
 };
 
@@ -100,12 +99,12 @@ inline Error unsupported_media_error(std::string msg) {
                       "Unsupported media: " + std::move(msg));
 }
 
-// Maps an engine transport/file error into the domain error space.
+// Maps an engine (ArchiveEngine tag/io) error into the domain error space.
 Error from_engine(const arc::Error &e);
 
 inline bool is_retryable_network_error(const Error &e) { return e.retryable_network; }
 
-// Same shape as arc::Result but carrying the domain Error.
+// Result<T> carrying the domain Error.
 template <typename T>
 class Result {
 public:

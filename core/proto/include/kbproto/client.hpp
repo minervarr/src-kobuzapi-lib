@@ -123,9 +123,9 @@ public:
     std::string gender;
     std::string language_code;
     std::string postal_code;
-    // Login hashes the password with MD5 before sending; registration uses the
-    // same legacy convention by default. Set false only if a server expects
-    // the raw password string.
+    // Login hashes the password with MD5 before sending; registration uses
+    // the same convention by default. Set false only if a server expects the
+    // raw password string.
     bool hash_password = true;
   };
   Json register_account(const RegistrationRequest &request);
@@ -236,9 +236,6 @@ public:
   Json track_get(std::string_view track_id);
   TrackDetails track_details(std::string_view track_id);
   Json track_get_list(std::string_view json_body);
-  LegacyMediaFile legacy_file_url(std::string_view track_id, int format_id,
-                                  std::string_view intent = "download",
-                                  bool sample = false);
   Json meta_get_list(std::string_view json_body);
   Json protected_urls(std::string_view keys);
 

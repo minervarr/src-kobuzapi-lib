@@ -224,26 +224,6 @@ void from_json(const json &j, Playlist &v) {
     get_opt(j, "updated_at", v.updated_at);
 }
 
-void from_json(const json &j, FileUrl &v) {
-    get_opt(j, "track_id", v.track_id);
-    get_opt(j, "duration", v.duration);
-    get_opt(j, "url", v.url);
-    get_opt(j, "format_id", v.format_id);
-    get_opt(j, "mime_type", v.mime_type);
-    get_opt(j, "sampling_rate", v.sampling_rate);
-    get_opt(j, "bit_depth", v.bit_depth);
-    get_opt(j, "status", v.status);
-    get_opt(j, "message", v.message);
-    v.code = jsonu::flexible_string_id(j, "code");
-    get_opt(j, "file_type", v.file_type);
-    get_opt(j, "url_template", v.url_template);
-    get_opt(j, "n_segments", v.segments_count);
-    get_opt(j, "n_channels", v.channels_count);
-    get_opt(j, "secret_key_hex", v.secret_key_hex);
-    get_opt(j, "audio_file_id", v.audio_file_id);
-    get_opt(j, "blob", v.blob);
-}
-
 void from_json(const json &j, AlbumSearchResponse &v) { j.at("albums").get_to(v.albums); }
 void from_json(const json &j, ArtistSearchResponse &v) { j.at("artists").get_to(v.artists); }
 void from_json(const json &j, TrackSearchResponse &v) { j.at("tracks").get_to(v.tracks); }

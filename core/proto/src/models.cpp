@@ -323,21 +323,6 @@ std::optional<std::int64_t> optional_int64_field(const Json &object,
   return value->as_int64();
 }
 
-std::optional<double> optional_double_field(const Json &object,
-                                            std::string_view key,
-                                            std::string_view what) {
-  const Json *value = object.find(key);
-  if (value == nullptr || value->is_null()) {
-    return std::nullopt;
-  }
-  if (!value->is_number()) {
-    throw Error(ErrorKind::MalformedResponse, std::string(what) + "." +
-                                                  std::string(key) +
-                                                  " is not a number");
-  }
-  return value->as_double();
-}
-
 std::string nested_name_field(const Json &object, std::string_view key) {
   const Json *value = object.find(key);
   if (value == nullptr || value->is_null()) {
@@ -925,38 +910,6 @@ StorySummary parse_story_summary(const Json &json) {
     story.rubric_slugs = named_string_list(object, "rubric_slugs");
   }
   return story;
-}
-
-LegacyMediaFile parse_legacy_media_file(const Json &json) {
-  const Json &object = require_object(json, "track/getFileUrl");
-  LegacyMediaFile file;
-  file.raw = json;
-  file.track_id = scalar_field(object, "track_id");
-  if (file.track_id.empty()) {
-    file.track_id = scalar_field(object, "id");
-  }
-  file.url = nullable_string_field(object, "url");
-  if (file.url.empty() || !is_https_url(file.url)) {
-    throw Error(ErrorKind::MalformedResponse,
-                "track/getFileUrl.url must be an https URL");
-  }
-  file.mime_type = nullable_string_field(object, "mime_type");
-  file.blob = nullable_string_field(object, "blob");
-  if (const auto format =
-          optional_int_field(object, "format_id", "track/getFileUrl")) {
-    file.format_id = *format;
-  }
-  if (const auto duration =
-          optional_int_field(object, "duration", "track/getFileUrl")) {
-    file.duration = *duration;
-  }
-  file.sampling_rate =
-      optional_double_field(object, "sampling_rate", "track/getFileUrl")
-          .value_or(0.0);
-  file.bit_depth =
-      optional_double_field(object, "bit_depth", "track/getFileUrl")
-          .value_or(0.0);
-  return file;
 }
 
 std::string FullMediaFile::segment_url(int segment_index) const {

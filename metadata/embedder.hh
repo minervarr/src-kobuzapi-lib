@@ -1,8 +1,8 @@
 #pragma once
 
-// Port of src/metadata/embedder/* — builds the tag payload from
-// ComprehensiveMetadata (format-specific artist/composer/date handling)
-// and writes it via the engine's TagLib facade.
+// Builds the tag payload from ComprehensiveMetadata (format-specific
+// artist/composer/date handling) and writes it through arc_tag (FLAC/MP3)
+// or the native MP4 writer.
 
 #include <string>
 
@@ -12,8 +12,9 @@
 
 namespace kb {
 
-// FLAC -> Vorbis Comments, MP3 -> ID3v2 (decided by the file extension,
-// like the Rust file-type probe). Existing tags are replaced.
+// FLAC -> Vorbis Comments, MP3 -> ID3v2, MP4/M4A -> moov/udta/meta/ilst
+// (container sniffed from the file, falling back to extension). Existing
+// tags are replaced.
 Result<void> embed_metadata_in_file(const std::string &path,
                                     const ComprehensiveMetadata &meta,
                                     const MetadataConfig &config);

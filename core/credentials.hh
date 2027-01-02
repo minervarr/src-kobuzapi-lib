@@ -2,13 +2,10 @@
 
 // Application credentials and .env persistence.
 //
-// The current Qobuz application uses a fixed set of official OAuth
-// credentials discovered in the shipped Android client (10.4.0.0). The old
-// web-player bundle scraper was removed: its secret extraction broke whenever
-// the minifier changed and it cannot produce the OAuth secret required for
-// token refresh. An explicit Config (or a .env file) may still override the
-// values for testing, but an empty configuration always falls back to the
-// official values.
+// The Qobuz application uses the fixed official OAuth credentials discovered
+// in the shipped Android client (10.4.0.0). An explicit Config (or a .env
+// file) may override the values for testing; an empty configuration falls
+// back to the official values.
 
 #include <optional>
 #include <string>

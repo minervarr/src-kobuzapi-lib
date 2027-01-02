@@ -1,6 +1,6 @@
 #pragma once
 
-// Port of src/metadata/config.rs — field toggles for metadata embedding.
+// Field toggles for metadata embedding.
 
 #include <bitset>
 #include <cstddef>
@@ -34,7 +34,7 @@ enum class MetadataField : size_t {
     Count_, // sentinel
 };
 
-// Default: everything enabled except Comment (matching the Rust Default).
+// Default: everything enabled except Comment.
 class MetadataConfig {
 public:
     static MetadataConfig all() {

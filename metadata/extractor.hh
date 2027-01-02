@@ -1,6 +1,6 @@
 #pragma once
 
-// Port of src/metadata/extractor.rs — metadata extraction from API models.
+// Metadata extraction from API models.
 
 #include <cstdint>
 #include <optional>

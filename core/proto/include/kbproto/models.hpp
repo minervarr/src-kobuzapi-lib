@@ -309,18 +309,6 @@ struct StorySummary {
   Json raw;
 };
 
-struct LegacyMediaFile {
-  std::string track_id;
-  std::string url;
-  std::string mime_type;
-  std::string blob;
-  int format_id = 0;
-  int duration = 0;
-  double sampling_rate = 0.0;
-  double bit_depth = 0.0;
-  Json raw;
-};
-
 AlbumDetails parse_album_details(const Json &json,
                                  std::string_view fallback_id = {});
 ArtistDetails parse_artist_details(const Json &json);
@@ -329,6 +317,5 @@ AwardDetails parse_award_details(const Json &json);
 PlaylistSummary parse_playlist_summary(const Json &json);
 TrackDetails parse_track_details(const Json &json);
 StorySummary parse_story_summary(const Json &json);
-LegacyMediaFile parse_legacy_media_file(const Json &json);
 
 } // namespace kbproto

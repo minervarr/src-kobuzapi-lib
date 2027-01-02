@@ -1,7 +1,6 @@
 #pragma once
 
-// Port of src/metadata/embedder/performers.rs — performer string parsing
-// and composer deduplication.
+// Performer string parsing and composer deduplication.
 
 #include <set>
 #include <string>

@@ -1063,19 +1063,6 @@ Json QobuzClient::track_get_list(std::string_view json_body) {
   return post_json("track/getList", json_body);
 }
 
-LegacyMediaFile QobuzClient::legacy_file_url(std::string_view track_id,
-                                             int format_id,
-                                             std::string_view intent,
-                                             bool sample) {
-  const std::vector<NameValue> query = {
-      {"track_id", std::string(track_id)},
-      {"format_id", std::to_string(format_id)},
-      {"intent", std::string(intent)},
-      {"sample", sample ? "true" : "false"},
-  };
-  return parse_legacy_media_file(get_json("track/getFileUrl", query, true));
-}
-
 Json QobuzClient::meta_get_list(std::string_view json_body) {
   return post_json("meta/getList", json_body);
 }

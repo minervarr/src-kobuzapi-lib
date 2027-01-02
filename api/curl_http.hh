@@ -3,9 +3,8 @@
 // Small libcurl transport with explicit safety limits: HTTPS-only requests
 // and redirects, a bounded redirect count, bounded response size, total
 // request timeout, connect timeout, optional CA bundle and a shared DNS/TLS/
-// connection cache for concurrent requests. Used by the modern protocol core
-// and CDN helpers; the legacy arc::HttpClient facade remains for source
-// compatibility with existing consumers.
+// connection cache for concurrent requests. Used by the protocol client and
+// CDN helpers.
 
 #include <atomic>
 #include <cstdint>
@@ -13,10 +12,14 @@
 #include <string>
 #include <vector>
 
-#include "arc/http.hh"
 #include "../core/errors.hh"
 
 namespace kb {
+
+struct HttpResponse {
+    long status = 0;
+    std::string body;
+};
 
 class CurlHttpClient {
 public:
@@ -42,7 +45,7 @@ public:
     // normal response (status/body), transport failures as Error. When cancel
     // is non-null the transfer is aborted as soon as it becomes true and
     // ErrorCode::Canceled is returned.
-    Result<arc::HttpResponse> request(
+    Result<HttpResponse> request(
         const std::string &method, const std::string &url,
         const std::vector<std::string> &headers, const std::string &body,
         const std::atomic<bool> *cancel = nullptr) const;

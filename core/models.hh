@@ -1,9 +1,8 @@
 #pragma once
 
-// Port of src/models/* — every field optional, mirroring the Rust models.
-// Box<T> fields become std::shared_ptr<T> (null = absent); Option<T> fields
-// become std::optional<T>. Raw serde_json::Value passthroughs are stored as
-// arc::json::Value (null = absent).
+// Qobuz API models: optional fields use std::optional<T>, nested objects use
+// std::shared_ptr<T> (null = absent), and raw JSON passthroughs use
+// arc::json::Value.
 
 #include <cstdint>
 #include <memory>
@@ -16,7 +15,7 @@
 
 namespace kb {
 
-// Quality format IDs for track downloads (src/models/file_url.rs).
+// Quality format IDs for track downloads.
 namespace quality {
 inline constexpr int MP3_320 = 5;
 inline constexpr int FLAC_16_44 = 6;
@@ -134,14 +133,6 @@ struct Album {
     std::optional<int> maximum_bit_depth;
     std::optional<double> maximum_sampling_rate;
     std::optional<int> maximum_channel_count;
-
-    // Modern `file/url` full downloads are fragmented MP4 (M4A) for every
-    // format id, including FLAC audio and MP3-in-MP4. Direct preview downloads
-    // may still be native MP3/FLAC; the downloader chooses by MIME type.
-    static const char *extension_for_format(int format_id) {
-        (void)format_id;
-        return "m4a";
-    }
 };
 
 struct Track {
@@ -257,28 +248,6 @@ struct Playlist {
         if (auto u = first(images150)) return u;
         return first(images);
     }
-};
-
-struct FileUrl {
-    std::optional<int> track_id;
-    std::optional<double> duration;
-    std::optional<std::string> url;
-    std::optional<int> format_id;
-    std::optional<std::string> mime_type;
-    std::optional<double> sampling_rate;
-    std::optional<int> bit_depth;
-    std::optional<int> status;
-    std::optional<std::string> message;
-    std::optional<std::string> code;
-    // Modern DASH descriptor fields from `file/url` (full media responses).
-    std::optional<std::string> file_type;
-    std::optional<std::string> url_template;
-    std::optional<int> segments_count;
-    std::optional<int> channels_count;
-    std::optional<std::string> codec;
-    std::optional<std::string> secret_key_hex;
-    std::optional<std::string> audio_file_id;
-    std::optional<std::string> blob;
 };
 
 struct AlbumSearchResponse {
